@@ -17,12 +17,32 @@ const state = {
   menuOpen: true,
   mock: params.has('mock'),
   started: false,
+  mode: 'cubes',      // cubes | draw3d | board
+  page: 'main',       // main | settings
+  q: 1, qAuto: true,  // качество 0..2, авто-подстройка по FPS
+  color: 0, size: 2,
 };
+const QSCALE = [0.5, 0.75, 1.0];
+const PALETTE = ['#ff3b30', '#ff9f0a', '#ffd60a', '#30d158', '#0a84ff', '#bf5af2', '#ffffff', 'rainbow'];
+const SIZES = [0.003, 0.005, 0.008, 0.012, 0.018];   // радиус кисти, м
+
+// One Euro filter: гладко в покое, без задержки в движении
+class OneEuro {
+  constructor(mc, b) { this.mc = mc; this.b = b; this.x = null; this.dx = 0; this.t = 0; }
+  reset(x, t) { this.x = x; this.dx = 0; this.t = t; }
+  al(c, dt) { const r = 2 * Math.PI * c * dt; return r / (r + 1); }
+  f(x, t) {
+    if (this.x === null) { this.reset(x, t); return x; }
+    const dt = Math.max((t - this.t) / 1000, 1e-3), dx = (x - this.x) / dt;
+    this.dx += (dx - this.dx) * this.al(1, dt);
+    this.x += (x - this.x) * this.al(this.mc + this.b * Math.abs(this.dx), dt); this.t = t; return this.x;
+  }
+}
 const orient = { a: 0, b: 0, g: 0, has: false, lastT: 0 };
 let yawOffset = 0, needRecenter = true;
 const manual = { yaw: 0, pitch: 0 };
 let vidW = 640, vidH = 480, camOK = false;
-const stats = { fps: 0, handFps: 0, handCount: 0, _hf: 0, _ht: 0 };
+const stats = { infMs: 0, fps: 0, handFps: 0, handCount: 0, _hf: 0, _ht: 0 };
 const logLines = [];
 function log(s) { logLines.push(s); if (logLines.length > 4) logLines.shift(); console.log(s); }
 
@@ -31,7 +51,7 @@ const glCanvas = $('gl'), hudCanvas = $('hud'), video = $('cam');
 const renderer = new THREE.WebGLRenderer({ canvas: glCanvas, antialias: true, alpha: false, powerPreference: 'high-performance' });
 renderer.autoClear = false;
 renderer.setClearColor(0x05070c, 1);
-let PR = Math.min(window.devicePixelRatio || 1, 2);
+let PR = 1;
 const hud = hudCanvas.getContext('2d');
 
 // фон: видео с камеры (ортокамера, размер в CSS-пикселях)
@@ -136,9 +156,10 @@ function imgToEye(nx, ny, ew, eh) {
   return [(nx * dw + (ew - dw) / 2) / ew, (ny * dh + (eh - dh) / 2) / eh];
 }
 function resize() {
-  PR = Math.min(window.devicePixelRatio || 1, 2);
   const W = window.innerWidth, H = window.innerHeight;
-  renderer.setPixelRatio(PR); renderer.setSize(W, H, false);
+  const rpr = Math.max(0.5, Math.min(window.devicePixelRatio || 1, 1.5) * QSCALE[state.q]);
+  PR = Math.min(rpr, 1.25);   // HUD дешевле, чем 3D
+  renderer.setPixelRatio(rpr); renderer.setSize(W, H, false);
   hudCanvas.width = Math.round(W * PR); hudCanvas.height = Math.round(H * PR);
 }
 window.addEventListener('resize', resize);
@@ -187,11 +208,11 @@ function onHandResults(res) {
     used.add(best.i);
     const wasPresent = best.present;
     best.lm = lm; best.present = true; best.lastSeen = now;
-    const k = wasPresent ? 0.55 : 1;
-    best.img = [best.img[0] + (c[0] - best.img[0]) * k, best.img[1] + (c[1] - best.img[1]) * k];
+    if (!wasPresent || !best.fx) { best.fx = new OneEuro(1.5, 12); best.fy = new OneEuro(1.5, 12); best.fp = new OneEuro(0.6, 0.05); best.fx.reset(c[0], now); best.fy.reset(c[1], now); best.img = c.slice(); }
+    else best.img = [best.fx.f(c[0], now), best.fy.f(c[1], now)];
     const palm = Math.hypot((lm[9].x - lm[0].x) * vidW, (lm[9].y - lm[0].y) * vidH);
     const pd = Math.hypot((lm[4].x - lm[8].x) * vidW, (lm[4].y - lm[8].y) * vidH);
-    best.palm = best.palm * 0.6 + palm * 0.4; if (!wasPresent) best.palm = palm;
+    if (!wasPresent) { best.fp.reset(palm, now); best.palm = palm; } else best.palm = best.fp.f(palm, now);
     best.ratio = pd / Math.max(palm, 1);
     const np = best.pinch ? best.ratio < PINCH_OFF : best.ratio < PINCH_ON;
     if (np && !best.pinch) best.downEdge = true;
@@ -207,10 +228,12 @@ async function initHands() {
   await handsObj.initialize();
   handsReady = true; log('модель рук готова');
 }
+let lastSend = 0;
 function pumpHands() {
-  if (handsReady && camOK && !handsBusy && video.readyState >= 2 && !state.mock) {
-    handsBusy = true;
-    handsObj.send({ image: video }).catch(e => log('hands: ' + e)).finally(() => { handsBusy = false; });
+  const t0 = performance.now();
+  if (handsReady && camOK && !handsBusy && video.readyState >= 2 && !state.mock && t0 - lastSend > (state.q === 0 ? 50 : 25)) {
+    handsBusy = true; lastSend = t0;
+    handsObj.send({ image: video }).catch(e => log('hands: ' + e)).finally(() => { handsBusy = false; stats.infMs = stats.infMs * 0.8 + (performance.now() - t0) * 0.2; });
   }
   if (video.requestVideoFrameCallback) video.requestVideoFrameCallback(pumpHands); else setTimeout(pumpHands, 33);
 }
@@ -232,24 +255,43 @@ function mockHand(t) {
 }
 
 // ---------------------------------------------------------------- меню
-const BUTTONS = [
-  ['center', () => 'Центр'], ['reset', () => 'Сброс'], ['stereo', () => state.stereo ? 'Моно' : 'Стерео'], ['debug', () => 'Дебаг'], ['hide', () => 'Скрыть ▾'],
-  ['ipdm', () => 'IPD −'], ['ipdp', () => 'IPD +'], ['fovm', () => 'FOV −'], ['fovp', () => 'FOV +'], ['mock', () => state.mock ? 'Мок: вкл' : 'Мок: выкл'],
-];
+const MODES = ['cubes', 'draw3d', 'board'];
+const MODE_LABEL = { cubes: 'Кубики', draw3d: '3D кисть', board: 'Холст' };
+function menuButtons() {
+  const row1 = [['mode', MODE_LABEL[state.mode]], ['center', 'Центр'], ['stereo', state.stereo ? 'Моно' : 'Стерео'],
+    ['quality', 'Гр.: ' + (state.qAuto ? 'авто' : ['низк', 'сред', 'выс'][state.q])], ['page', state.page === 'main' ? 'Ещё' : 'Назад'], ['hide', 'Скрыть']];
+  let row2;
+  if (state.page === 'settings') row2 = [['ipdm', 'IPD −'], ['ipdp', 'IPD +'], ['fovm', 'FOV −'], ['fovp', 'FOV +'], ['debug', 'Дебаг'], ['mock', 'Мок']];
+  else if (state.mode === 'cubes') row2 = [['reset', 'Сброс']];
+  else row2 = [['color', ''], ['thin', 'Тоньше'], ['thick', 'Толще'], ['undo', 'Отмена'], ['clear', 'Очистить']];
+  return [row1, row2];
+}
 function menuRects(ew, eh) {
-  if (!state.menuOpen) { const w = Math.min(150, ew * 0.3), h = Math.min(64, eh * 0.07); return [{ id: 'show', label: '☰ Меню', x: ew / 2 - w / 2, y: eh - h - eh * 0.03, w, h }]; }
-  const cols = 5, rows = 2, gap = 8;
-  const bh = Math.min(84, eh * 0.085), tw = ew * 0.94, bw = (tw - gap * (cols - 1)) / cols;
-  const x0 = (ew - tw) / 2, y0 = eh - eh * 0.03 - rows * bh - (rows - 1) * gap;
-  return BUTTONS.map(([id, lab], i) => ({ id, label: lab(), x: x0 + (i % cols) * (bw + gap), y: y0 + Math.floor(i / cols) * (bh + gap), w: bw, h: bh }));
+  if (!state.menuOpen) { const w = Math.min(150, ew * 0.3), h = Math.min(64, eh * 0.09); return [{ id: 'show', label: '☰ Меню', x: ew / 2 - w / 2, y: eh - h - eh * 0.03, w, h }]; }
+  const rows = menuButtons(), cols = 6, gap = 6;
+  const bh = Math.min(84, eh * 0.1), tw = ew * 0.95, bw = (tw - gap * (cols - 1)) / cols;
+  const x0 = (ew - tw) / 2, y0 = eh - eh * 0.03 - 2 * bh - gap, out = [];
+  rows.forEach((row, ri) => row.forEach(([id, label], ci) => out.push({ id, label, x: x0 + ci * (bw + gap), y: y0 + ri * (bh + gap), w: bw, h: bh })));
+  return out;
 }
 const flash = {};
+function onModeChange() {
+  slots.forEach(s => { release(s); endStroke(s); });
+  cubes.forEach(c => { c.mesh.visible = state.mode === 'cubes'; });
+  board.visible = state.mode === 'board';
+  state.page = 'main';
+}
 function activate(id) {
   flash[id] = performance.now();
   switch (id) {
+    case 'mode': state.mode = MODES[(MODES.indexOf(state.mode) + 1) % MODES.length]; onModeChange(); break;
+    case 'page': state.page = state.page === 'main' ? 'settings' : 'main'; break;
     case 'center': recenter(); break;
     case 'reset': resetCubes(); break;
     case 'stereo': state.stereo = !state.stereo; break;
+    case 'quality':
+      if (state.qAuto) { state.qAuto = false; state.q = 0; } else if (state.q < 2) state.q++; else state.qAuto = true;
+      resize(); break;
     case 'debug': state.debug = !state.debug; break;
     case 'hide': state.menuOpen = false; break;
     case 'show': state.menuOpen = true; break;
@@ -258,7 +300,69 @@ function activate(id) {
     case 'fovm': state.fov = Math.max(35, state.fov - 3); break;
     case 'fovp': state.fov = Math.min(100, state.fov + 3); break;
     case 'mock': state.mock = !state.mock; if (!state.mock) slots.forEach(s => { s.present = false; s.pinch = false; }); break;
+    case 'color': state.color = (state.color + 1) % PALETTE.length; break;
+    case 'thin': state.size = Math.max(0, state.size - 1); break;
+    case 'thick': state.size = Math.min(SIZES.length - 1, state.size + 1); break;
+    case 'undo': undoStroke(); break;
+    case 'clear': clearStrokes(); break;
   }
+}
+
+// ---------------------------------------------------------------- рисование (3D кисть и холст)
+const MAXP = 30000;
+const strokeMesh = new THREE.InstancedMesh(new THREE.SphereGeometry(1, 6, 4), new THREE.MeshBasicMaterial(), MAXP);
+strokeMesh.setColorAt(0, new THREE.Color(1, 1, 1));       // создаёт instanceColor (пока count == MAXP)
+strokeMesh.count = 0; strokeMesh.frustumCulled = false;
+strokeMesh.instanceMatrix.setUsage(THREE.DynamicDrawUsage); strokeMesh.instanceColor.setUsage(THREE.DynamicDrawUsage);
+world.add(strokeMesh);
+const BOARD_Z = -0.9, BW = 1.3, BH = 0.8;
+const board = new THREE.Group();
+board.add(new THREE.Mesh(new THREE.PlaneGeometry(BW, BH), new THREE.MeshBasicMaterial({ color: 0xffffff, transparent: true, opacity: 0.14, depthWrite: false, side: THREE.DoubleSide })));
+board.add(new THREE.LineSegments(new THREE.EdgesGeometry(new THREE.PlaneGeometry(BW, BH)), new THREE.LineBasicMaterial({ color: 0xffffff })));
+board.position.set(0, 0, BOARD_Z); board.visible = false; world.add(board);
+const strokes = [];
+const _m4 = new THREE.Matrix4(), _col = new THREE.Color(), _sc = new THREE.Vector3(), _qI = new THREE.Quaternion();
+let rainbowH = 0;
+function penColor() {
+  if (PALETTE[state.color] === 'rainbow') { rainbowH = (rainbowH + 0.004) % 1; return _col.setHSL(rainbowH, 1, 0.55); }
+  return _col.set(PALETTE[state.color]);
+}
+function stamp(p, r) {
+  if (strokeMesh.count >= MAXP) return false;
+  const i = strokeMesh.count++;
+  _sc.set(r, r, r); _m4.compose(p, _qI, _sc);
+  strokeMesh.setMatrixAt(i, _m4); strokeMesh.setColorAt(i, penColor());
+  strokeMesh.instanceMatrix.needsUpdate = true; strokeMesh.instanceColor.needsUpdate = true;
+  return true;
+}
+function undoStroke() { const s = strokes.pop(); if (s) strokeMesh.count = s.start; }
+function clearStrokes() { strokes.length = 0; strokeMesh.count = 0; }
+function beginStroke(s) { s.pen = { start: strokeMesh.count, last: null, r: SIZES[state.size] }; }
+function endStroke(s) {
+  if (s.pen && s.pen.start < strokeMesh.count) strokes.push({ start: s.pen.start, end: strokeMesh.count });
+  s.pen = null;
+}
+const _pp = new THREE.Vector3();
+function penPoint(s, ray) {
+  if (state.mode === 'board') {
+    if (ray.direction.z > -0.05) return null;
+    const t = (BOARD_Z - ray.origin.z) / ray.direction.z;
+    _pp.copy(ray.direction).multiplyScalar(t).add(ray.origin);
+    if (Math.abs(_pp.x) > BW / 2 || Math.abs(_pp.y) > BH / 2) return null;
+    _pp.z = BOARD_Z + 0.003; return _pp;
+  }
+  const dist = Math.max(0.25, Math.min(2.5, 50 / Math.max(s.palm, 20)));   // ближе рука = ближе линия
+  return _pp.copy(ray.direction).multiplyScalar(dist).add(ray.origin);
+}
+function extendStroke(s, ray) {
+  const pen = s.pen, p = penPoint(s, ray);
+  if (!p) { pen.last = null; return; }
+  if (!pen.last) { if (stamp(p, pen.r)) pen.last = p.clone(); return; }
+  const d = p.distanceTo(pen.last), step = pen.r * 0.7;
+  if (d < step) return;
+  const n = Math.floor(d / step);
+  for (let k = 1; k <= n; k++) { _tmp.copy(pen.last).lerp(p, k / n); if (!stamp(_tmp, pen.r)) break; }
+  pen.last.copy(p);
 }
 
 // ---------------------------------------------------------------- взаимодействие
@@ -290,24 +394,30 @@ function processHands(now, dt, ew, eh) {
   const rects = menuRects(ew, eh);
   slots.forEach(s => {
     if (s.present && now - s.lastSeen > 400) { s.present = false; s.pinch = false; s.downEdge = s.upEdge = false; }
-    if (!s.present) { release(s); s.hoverBtn = null; s.hoverCube = null; return; }
+    if (!s.present) { release(s); endStroke(s); s.hoverBtn = null; s.hoverCube = null; return; }
     const [u, v] = imgToEye(s.img[0], s.img[1], ew, eh); s.uv = [u, v];
     const px = u * ew, py = v * eh;
     s.hoverBtn = null;
     for (const r of rects) if (px >= r.x && px <= r.x + r.w && py >= r.y && py <= r.y + r.h) { s.hoverBtn = r.id; break; }
     if (s.downEdge) {
       s.downEdge = false;
-      if (s.hoverBtn) activate(s.hoverBtn);
+      if (s.hoverBtn) { activate(s.hoverBtn); s.blocked = true; }
       else {
-        const hit = pickCube(rayFromUV(u, v, ew, eh));
-        if (hit && !hit.cube.grabbedBy) {
-          hit.cube.grabbedBy = s; hit.cube.floating = false; hit.cube.vel.set(0, 0, 0);
-          s.grab = { cube: hit.cube, dist: hit.t, palm0: s.palm, vel: new THREE.Vector3(), last: hit.cube.mesh.position.clone() };
-        }
+        s.blocked = false;
+        if (state.mode === 'cubes') {
+          const hit = pickCube(rayFromUV(u, v, ew, eh));
+          if (hit && !hit.cube.grabbedBy) {
+            hit.cube.grabbedBy = s; hit.cube.floating = false; hit.cube.vel.set(0, 0, 0);
+            s.grab = { cube: hit.cube, dist: hit.t, palm0: s.palm, vel: new THREE.Vector3(), last: hit.cube.mesh.position.clone() };
+          }
+        } else beginStroke(s);
       }
     }
-    if (s.upEdge) { s.upEdge = false; release(s); }
-    if (s.grab) {
+    if (s.upEdge) { s.upEdge = false; release(s); endStroke(s); s.blocked = false; }
+    if (state.mode !== 'cubes') {
+      s.hoverCube = null;
+      if (s.pen && s.pinch && !s.blocked) extendStroke(s, rayFromUV(u, v, ew, eh));
+    } else if (s.grab) {
       const ray = rayFromUV(u, v, ew, eh), g = s.grab;
       const k = Math.max(0.45, Math.min(2.4, g.palm0 / Math.max(s.palm, 1)));   // ближе рука = ближе кубик
       _tmp.copy(ray.direction).multiplyScalar(g.dist * k).add(ray.origin);
@@ -322,6 +432,7 @@ function processHands(now, dt, ew, eh) {
   });
 }
 function stepCubes(now, dt) {
+  if (state.mode !== 'cubes') return;
   cubes.forEach(c => {
     const m = c.mesh;
     if (c.grabbedBy) { /* позицию ведёт рука */ }
@@ -342,72 +453,87 @@ function stepCubes(now, dt) {
 
 // ---------------------------------------------------------------- HUD
 function rr(ctx, x, y, w, h, r) { ctx.beginPath(); ctx.moveTo(x + r, y); ctx.arcTo(x + w, y, x + w, y + h, r); ctx.arcTo(x + w, y + h, x, y + h, r); ctx.arcTo(x, y + h, x, y, r); ctx.arcTo(x, y, x + w, y, r); ctx.closePath(); }
+function penCss() {
+  if (PALETTE[state.color] === 'rainbow') return `hsl(${Math.round(rainbowH * 360)},100%,55%)`;
+  return PALETTE[state.color];
+}
 function drawEyeHud(ew, eh, now) {
   const ctx = hud;
-  // меню
   menuRects(ew, eh).forEach(r => {
     const hov = slots.some(s => s.present && s.hoverBtn === r.id), fl = flash[r.id] && now - flash[r.id] < 250;
     const on = (r.id === 'debug' && state.debug) || (r.id === 'mock' && state.mock);
     ctx.fillStyle = fl ? 'rgba(120,255,140,.95)' : hov ? 'rgba(62,166,255,.92)' : on ? 'rgba(40,110,70,.8)' : 'rgba(12,18,30,.72)';
     rr(ctx, r.x, r.y, r.w, r.h, 12); ctx.fill();
     ctx.strokeStyle = hov ? '#fff' : 'rgba(255,255,255,.45)'; ctx.lineWidth = 2; ctx.stroke();
-    ctx.fillStyle = fl || hov ? '#001' : '#fff'; ctx.font = `bold ${Math.round(Math.min(26, r.h * 0.34))}px system-ui,sans-serif`;
+    if (r.id === 'color') {
+      ctx.fillStyle = penCss(); rr(ctx, r.x + 8, r.y + 8, r.w - 16, r.h - 16, 8); ctx.fill();
+      return;
+    }
+    ctx.fillStyle = fl || hov ? '#001' : '#fff';
+    let fs = Math.round(Math.min(24, r.h * 0.4));
+    ctx.font = `bold ${fs}px system-ui,sans-serif`;
+    while (fs > 9 && ctx.measureText(r.label).width > r.w - 8) { fs--; ctx.font = `bold ${fs}px system-ui,sans-serif`; }
     ctx.textAlign = 'center'; ctx.textBaseline = 'middle'; ctx.fillText(r.label, r.x + r.w / 2, r.y + r.h / 2);
   });
-  // скелеты рук
   slots.forEach(s => {
     if (!s.present || !s.lm) return;
     const P = s.lm.map(p => { const [u, v] = imgToEye(p.x, p.y, ew, eh); return [u * ew, v * eh]; });
     const col = s.pinch ? '#7dff6a' : s.color;
-    ctx.lineWidth = 4; ctx.lineCap = 'round'; ctx.strokeStyle = col; ctx.shadowColor = col; ctx.shadowBlur = 8;
+    ctx.lineWidth = 4; ctx.lineCap = 'round'; ctx.strokeStyle = col;
     ctx.beginPath(); CONN.forEach(([a, b]) => { ctx.moveTo(P[a][0], P[a][1]); ctx.lineTo(P[b][0], P[b][1]); }); ctx.stroke();
-    ctx.shadowBlur = 0;
     P.forEach((p, i) => { ctx.fillStyle = TIPS.includes(i) ? '#fff' : col; ctx.beginPath(); ctx.arc(p[0], p[1], TIPS.includes(i) ? 7 : 4.5, 0, 7); ctx.fill(); });
-    // курсор щипка
     const [u, v] = s.uv || imgToEye(s.img[0], s.img[1], ew, eh), cx = u * ew, cy = v * eh;
     ctx.strokeStyle = s.pinch ? '#7dff6a' : '#fff'; ctx.lineWidth = 3;
     ctx.beginPath(); ctx.arc(cx, cy, s.pinch ? 12 : 22, 0, 7); ctx.stroke();
+    if (state.mode !== 'cubes' && !s.hoverBtn) { ctx.fillStyle = penCss(); ctx.beginPath(); ctx.arc(cx, cy, s.pinch ? 7 : 5, 0, 7); ctx.fill(); }
     if (s.grab) { ctx.fillStyle = 'rgba(125,255,106,.35)'; ctx.beginPath(); ctx.arc(cx, cy, 30, 0, 7); ctx.fill(); }
   });
-  // центр взгляда
   ctx.fillStyle = 'rgba(255,255,255,.7)'; ctx.beginPath(); ctx.arc(ew / 2, eh / 2, 3, 0, 7); ctx.fill();
   if (!slots.some(s => s.present) && state.started) {
     ctx.fillStyle = 'rgba(255,255,255,.8)'; ctx.font = '20px system-ui,sans-serif'; ctx.textAlign = 'center'; ctx.textBaseline = 'top';
-    ctx.fillText('покажи руки в камеру', ew / 2, eh * 0.06 + (state.debug ? 96 : 0));
+    ctx.fillText('покажи руки в камеру', ew / 2, eh * 0.06 + (state.debug ? 118 : 0));
   }
   if (state.debug) {
     const L = [
-      `FPS ${stats.fps.toFixed(0)} · руки ${stats.handCount} (${stats.handFps.toFixed(0)}/с) · ${state.stereo ? 'стерео' : 'моно'}`,
+      `FPS ${stats.fps.toFixed(0)} · руки ${stats.handCount} (${stats.handFps.toFixed(0)}/с, ${stats.infMs.toFixed(0)}мс) · ${state.stereo ? 'стерео' : 'моно'}`,
       orient.has ? `гиро a${(orient.a / D2R).toFixed(0)} b${(orient.b / D2R).toFixed(0)} g${(orient.g / D2R).toFixed(0)}` : 'гиро: нет (тяни мышью/пальцем)',
-      `IPD ${(state.ipd * 1000).toFixed(0)}мм · FOV ${state.fov.toFixed(0)}° · видео ${camOK ? vidW + '×' + vidH : 'нет'}`,
+      `IPD ${(state.ipd * 1000).toFixed(0)}мм · FOV ${state.fov.toFixed(0)}° · видео ${camOK ? vidW + '×' + vidH : 'нет'} · гр ${state.qAuto ? 'авто' : ''}${state.q}`,
       'щипок: ' + slots.map(s => s.present ? `${s.i ? 'B' : 'A'} ${s.ratio.toFixed(2)}${s.pinch ? '●' : '○'}` : `${s.i ? 'B' : 'A'} —`).join('  '),
-    ].concat(logLines.slice(-1));
+      `${MODE_LABEL[state.mode]} · кисть ${(SIZES[state.size] * 2000).toFixed(0)}мм · мазков ${strokes.length} · точек ${strokeMesh.count}`,
+    ];
     ctx.font = '16px ui-monospace,monospace'; ctx.textAlign = 'left'; ctx.textBaseline = 'top';
-    const x = ew * 0.1, y = eh * 0.04;
-    ctx.fillStyle = 'rgba(0,0,0,.55)'; rr(ctx, x - 8, y - 6, Math.min(ew * 0.8, 520), L.length * 22 + 10, 8); ctx.fill();
+    const x = ew * 0.05, y = eh * 0.03;
+    ctx.fillStyle = 'rgba(0,0,0,.55)'; rr(ctx, x - 8, y - 6, Math.min(ew * 0.9, 560), L.length * 22 + 10, 8); ctx.fill();
     ctx.fillStyle = '#9dffb0'; L.forEach((t, i) => ctx.fillText(t, x, y + i * 22));
   }
 }
 
 // ---------------------------------------------------------------- главный цикл
-let lastT = performance.now(), fpsAcc = 0, fpsN = 0;
+let lastT = performance.now(), fpsAcc = 0, fpsN = 0, qLow = 0, qHigh = 0;
+const _off = new THREE.Vector3(), _xAxis = new THREE.Vector3(1, 0, 0);
 function frame(now) {
   requestAnimationFrame(frame);
   const dt = Math.min(0.05, (now - lastT) / 1000); lastT = now;
-  fpsAcc += dt; fpsN++; if (fpsAcc > 0.5) { stats.fps = fpsN / fpsAcc; fpsAcc = 0; fpsN = 0; }
+  fpsAcc += dt; fpsN++;
+  if (fpsAcc > 0.5) {
+    stats.fps = fpsN / fpsAcc; fpsAcc = 0; fpsN = 0;
+    if (state.qAuto && state.started) {   // авто-качество: подстраиваем разрешение под FPS
+      if (stats.fps < 38) { qLow++; qHigh = 0; } else if (stats.fps > 56) { qHigh++; qLow = 0; } else { qLow = 0; qHigh = 0; }
+      if (qLow >= 3 && state.q > 0) { state.q--; qLow = 0; resize(); }
+      if (qHigh >= 12 && state.q < 2) { state.q++; qHigh = 0; resize(); }
+    }
+  }
   if (state.mock) mockHand(now);
   updateHead();
   const eyes = layout(), ew = eyes[0].w, eh = eyes[0].h;
   processHands(now, dt, ew, eh);
   stepCubes(now, dt);
 
-  // камеры глаз
   const half = state.ipd / 2;
-  const off = new THREE.Vector3(1, 0, 0).applyQuaternion(headQ);
+  _off.copy(_xAxis).applyQuaternion(headQ);
   [camL, camR, headCam].forEach(c => { c.fov = state.fov; c.aspect = ew / eh; c.updateProjectionMatrix(); c.quaternion.copy(headQ); });
-  camL.position.copy(off).multiplyScalar(-half); camR.position.copy(off).multiplyScalar(half);
+  camL.position.copy(_off).multiplyScalar(-half); camR.position.copy(_off).multiplyScalar(half);
 
-  // фон: размер видео «cover» в CSS-пикселях
   const va = vidW / vidH, ea = ew / eh;
   let dw, dh; if (ea < va) { dh = eh; dw = eh * va; } else { dw = ew; dh = ew / va; }
   bgCam.left = -ew / 2; bgCam.right = ew / 2; bgCam.top = eh / 2; bgCam.bottom = -eh / 2; bgCam.updateProjectionMatrix();
@@ -446,14 +572,15 @@ async function start() {
 $('go').addEventListener('click', start);
 resetCubes(); resize(); requestAnimationFrame(frame);
 window.__vr = {
-  state, cubes, slots, recenter, resetCubes, start, orient,
-  uvOfCube(i) { // где кубик на экране (доля глаза)
+  state, cubes, slots, strokes, strokeMesh, recenter, resetCubes, start, orient,
+  setMode(m) { state.mode = m; onModeChange(); },
+  uvOfCube(i) {
     const e = layout()[0], v = cubes[i].mesh.position.clone().applyQuaternion(headQ.clone().invert());
     if (v.z >= 0) return null;
     const f = 1 / Math.tan(state.fov * D2R / 2), asp = e.w / e.h;
     return [0.5 + (v.x / -v.z) * f / asp * 0.5, 0.5 - (v.y / -v.z) * f * 0.5];
   },
-  eyeUvToImg(u, v) { // обратное к imgToEye
+  eyeUvToImg(u, v) {
     const e = layout()[0], va = vidW / vidH, ea = e.w / e.h; let dw, dh;
     if (ea < va) { dh = e.h; dw = e.h * va; } else { dw = e.w; dh = e.w / va; }
     return [(u * e.w - (e.w - dw) / 2) / dw, (v * e.h - (e.h - dh) / 2) / dh];
