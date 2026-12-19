@@ -13,7 +13,8 @@ const state = {
   stereo: true,
   ipd: 0.064,        // м
   fov: 62,           // вертикальный FOV виртуальной камеры, °
-  debug: true,
+  debug: false,
+  turn: false, seen: false,
   menuOpen: true,
   mock: params.has('mock'),
   started: false,
@@ -186,6 +187,8 @@ async function startCamera() {
 // ---------------------------------------------------------------- руки
 const CONN = [[0,1],[1,2],[2,3],[3,4],[0,5],[5,6],[6,7],[7,8],[5,9],[9,10],[10,11],[11,12],[9,13],[13,14],[14,15],[15,16],[13,17],[0,17],[17,18],[18,19],[19,20]];
 const TIPS = [4, 8, 12, 16, 20];
+const SEG = [[0, 5], [0, 17], [5, 17], [0, 9], [9, 13], [13, 17], [5, 9]];   // кости ладони: по ним считаем расстояние до руки
+const FOCAL_PX = 502;   // фокус камеры телефона в пикселях при ширине 640 (≈65° по горизонтали)
 const slots = [0, 1].map(i => ({
   i, present: false, lastSeen: 0, lm: null, img: [0.5, 0.5], pinch: false, ratio: 1, palm: 0.1,
   downEdge: false, upEdge: false, grab: null, hoverBtn: null, hoverCube: null, color: i ? '#ffa24a' : '#4ad8ff',
@@ -199,7 +202,7 @@ function onHandResults(res) {
   const list = res.multiHandLandmarks || [];
   stats.handCount = list.length;
   const used = new Set();
-  list.forEach(lm => {
+  list.forEach((lm, idx) => {
     const c = [(lm[4].x + lm[8].x) / 2, (lm[4].y + lm[8].y) / 2];
     // сопоставляем с ближайшим слотом
     let best = null, bd = 1e9;
@@ -208,11 +211,21 @@ function onHandResults(res) {
     used.add(best.i);
     const wasPresent = best.present;
     best.lm = lm; best.present = true; best.lastSeen = now;
-    if (!wasPresent || !best.fx) { best.fx = new OneEuro(1.5, 12); best.fy = new OneEuro(1.5, 12); best.fp = new OneEuro(0.6, 0.05); best.fx.reset(c[0], now); best.fy.reset(c[1], now); best.img = c.slice(); }
+    if (!wasPresent || !best.fx) { best.fx = new OneEuro(1.5, 12); best.fy = new OneEuro(1.5, 12); best.fp = new OneEuro(0.6, 0.05); best.fd = new OneEuro(0.8, 1.5); best.fx.reset(c[0], now); best.fy.reset(c[1], now); best.img = c.slice(); }
     else best.img = [best.fx.f(c[0], now), best.fy.f(c[1], now)];
     const palm = Math.hypot((lm[9].x - lm[0].x) * vidW, (lm[9].y - lm[0].y) * vidH);
     const pd = Math.hypot((lm[4].x - lm[8].x) * vidW, (lm[4].y - lm[8].y) * vidH);
     if (!wasPresent) { best.fp.reset(palm, now); best.palm = palm; } else best.palm = best.fp.f(palm, now);
+    const wl = (res.multiHandWorldLandmarks || [])[idx];
+    if (wl && wl.length === 21) {
+      if (!best.w || !wasPresent) best.w = wl.map(p => ({ x: p.x, y: p.y, z: p.z }));
+      else best.w.forEach((p, i) => { const q = wl[i]; p.x += (q.x - p.x) * 0.55; p.y += (q.y - p.y) * 0.55; p.z += (q.z - p.z) * 0.55; });
+      // расстояние до руки: метрическая длина костей / их длина на кадре в пикселях
+      let sw = 0, si = 0;
+      SEG.forEach(([a, b]) => { sw += Math.hypot(wl[a].x - wl[b].x, wl[a].y - wl[b].y); si += Math.hypot((lm[a].x - lm[b].x) * vidW, (lm[a].y - lm[b].y) * vidH); });
+      const d = Math.max(0.2, Math.min(1.6, FOCAL_PX * (vidW / 640) * sw / Math.max(si, 1)));
+      if (!wasPresent) { best.fd.reset(d, now); best.dist = d; } else best.dist = best.fd.f(d, now);
+    } else best.w = null;
     best.ratio = pd / Math.max(palm, 1);
     const np = best.pinch ? best.ratio < PINCH_OFF : best.ratio < PINCH_ON;
     if (np && !best.pinch) best.downEdge = true;
@@ -251,7 +264,8 @@ function mockHand(t) {
   pts[4] = [pts[4][0] + (tip[0] + 0.03 - pts[4][0]) * p, pts[4][1] + (tip[1] + 0.03 - pts[4][1]) * p];
   pts[3] = [pts[3][0] + (tip[0] - 0.12 - pts[3][0]) * p * 0.8, pts[3][1] + (tip[1] + 0.2 - pts[3][1]) * p * 0.8];
   const lm = pts.map(([x, y]) => ({ x: m.cx + x * m.s * k, y: m.cy + y * m.s, z: 0 }));
-  onHandResults({ multiHandLandmarks: [lm] });
+  const world = pts.map(([x, y], i) => ({ x: x * 0.1125, y: y * 0.1125, z: (i === 3 || i === 4) ? -0.03 : 0.004 * (i % 4) }));
+  onHandResults({ multiHandLandmarks: [lm], multiHandWorldLandmarks: [world] });
 }
 
 // ---------------------------------------------------------------- меню
@@ -263,7 +277,7 @@ function menuButtons() {
   let row2;
   if (state.page === 'settings') row2 = [['ipdm', 'IPD −'], ['ipdp', 'IPD +'], ['fovm', 'FOV −'], ['fovp', 'FOV +'], ['debug', 'Дебаг'], ['mock', 'Мок']];
   else if (state.mode === 'cubes') row2 = [['reset', 'Сброс']];
-  else row2 = [['color', ''], ['thin', 'Тоньше'], ['thick', 'Толще'], ['undo', 'Отмена'], ['clear', 'Очистить']];
+  else { row2 = [['color', ''], ['thin', 'Тоньше'], ['thick', 'Толще'], ['undo', 'Отмена'], ['clear', 'Очистить']]; if (state.mode === 'draw3d') row2.push(['turn', 'Крутить']); }
   return [row1, row2];
 }
 function menuRects(ew, eh) {
@@ -279,7 +293,8 @@ function onModeChange() {
   slots.forEach(s => { release(s); endStroke(s); });
   cubes.forEach(c => { c.mesh.visible = state.mode === 'cubes'; });
   board.visible = state.mode === 'board';
-  state.page = 'main';
+  state.page = 'main'; state.turn = false;
+  if (state.mode === 'board') figure.rotation.set(0, 0, 0);   // холст всегда лицом к тебе
 }
 function activate(id) {
   flash[id] = performance.now();
@@ -303,18 +318,24 @@ function activate(id) {
     case 'color': state.color = (state.color + 1) % PALETTE.length; break;
     case 'thin': state.size = Math.max(0, state.size - 1); break;
     case 'thick': state.size = Math.min(SIZES.length - 1, state.size + 1); break;
+    case 'turn': state.turn = !state.turn; break;
     case 'undo': undoStroke(); break;
     case 'clear': clearStrokes(); break;
   }
 }
 
-// ---------------------------------------------------------------- рисование (3D кисть и холст)
-const MAXP = 30000;
-const strokeMesh = new THREE.InstancedMesh(new THREE.SphereGeometry(1, 6, 4), new THREE.MeshBasicMaterial(), MAXP);
-strokeMesh.setColorAt(0, new THREE.Color(1, 1, 1));       // создаёт instanceColor (пока count == MAXP)
-strokeMesh.count = 0; strokeMesh.frustumCulled = false;
-strokeMesh.instanceMatrix.setUsage(THREE.DynamicDrawUsage); strokeMesh.instanceColor.setUsage(THREE.DynamicDrawUsage);
-world.add(strokeMesh);
+// ---------------------------------------------------------------- рисование: настоящая 3D-геометрия (шары + трубки)
+const MAXP = 12000, PIVOT_Z = -0.7;
+const figure = new THREE.Group(); figure.position.set(0, 0, PIVOT_Z); world.add(figure);   // фигуру можно крутить вокруг этой точки
+const penMat = new THREE.MeshLambertMaterial();
+const ballMesh = new THREE.InstancedMesh(new THREE.SphereGeometry(1, 10, 8), penMat, MAXP);
+const tubeMesh = new THREE.InstancedMesh(new THREE.CylinderGeometry(1, 1, 1, 10, 1, true), penMat, MAXP);
+[ballMesh, tubeMesh].forEach(m => {
+  m.setColorAt(0, new THREE.Color(1, 1, 1));   // создаёт instanceColor (пока count == MAXP)
+  m.count = 0; m.frustumCulled = false;
+  m.instanceMatrix.setUsage(THREE.DynamicDrawUsage); m.instanceColor.setUsage(THREE.DynamicDrawUsage);
+  figure.add(m);
+});
 const BOARD_Z = -0.9, BW = 1.3, BH = 0.8;
 const board = new THREE.Group();
 board.add(new THREE.Mesh(new THREE.PlaneGeometry(BW, BH), new THREE.MeshBasicMaterial({ color: 0xffffff, transparent: true, opacity: 0.14, depthWrite: false, side: THREE.DoubleSide })));
@@ -322,24 +343,34 @@ board.add(new THREE.LineSegments(new THREE.EdgesGeometry(new THREE.PlaneGeometry
 board.position.set(0, 0, BOARD_Z); board.visible = false; world.add(board);
 const strokes = [];
 const _m4 = new THREE.Matrix4(), _col = new THREE.Color(), _sc = new THREE.Vector3(), _qI = new THREE.Quaternion();
+const _loc = new THREE.Vector3(), _dirv = new THREE.Vector3(), _upv = new THREE.Vector3(0, 1, 0), _qt = new THREE.Quaternion(), _mid = new THREE.Vector3();
 let rainbowH = 0;
 function penColor() {
   if (PALETTE[state.color] === 'rainbow') { rainbowH = (rainbowH + 0.004) % 1; return _col.setHSL(rainbowH, 1, 0.55); }
   return _col.set(PALETTE[state.color]);
 }
-function stamp(p, r) {
-  if (strokeMesh.count >= MAXP) return false;
-  const i = strokeMesh.count++;
-  _sc.set(r, r, r); _m4.compose(p, _qI, _sc);
-  strokeMesh.setMatrixAt(i, _m4); strokeMesh.setColorAt(i, penColor());
-  strokeMesh.instanceMatrix.needsUpdate = true; strokeMesh.instanceColor.needsUpdate = true;
+function addPoint(pen, pw) {
+  if (ballMesh.count >= MAXP || tubeMesh.count >= MAXP) return false;
+  _loc.copy(pw); figure.worldToLocal(_loc);
+  const col = penColor(), r = pen.r, i = ballMesh.count++;
+  _sc.set(r, r, r); _m4.compose(_loc, _qI, _sc); ballMesh.setMatrixAt(i, _m4); ballMesh.setColorAt(i, col);
+  if (pen.lastL) {
+    _dirv.copy(_loc).sub(pen.lastL); const len = _dirv.length();
+    if (len > 1e-5) {
+      _dirv.divideScalar(len); _qt.setFromUnitVectors(_upv, _dirv); _mid.copy(_loc).add(pen.lastL).multiplyScalar(0.5);
+      _sc.set(r, len, r); _m4.compose(_mid, _qt, _sc);
+      const j = tubeMesh.count++; tubeMesh.setMatrixAt(j, _m4); tubeMesh.setColorAt(j, col);
+    }
+  } else pen.lastL = new THREE.Vector3();
+  pen.lastL.copy(_loc);
+  [ballMesh, tubeMesh].forEach(m => { m.instanceMatrix.needsUpdate = true; m.instanceColor.needsUpdate = true; });
   return true;
 }
-function undoStroke() { const s = strokes.pop(); if (s) strokeMesh.count = s.start; }
-function clearStrokes() { strokes.length = 0; strokeMesh.count = 0; }
-function beginStroke(s) { s.pen = { start: strokeMesh.count, last: null, r: SIZES[state.size] }; }
+function undoStroke() { const s = strokes.pop(); if (s) { ballMesh.count = s.b0; tubeMesh.count = s.t0; } }
+function clearStrokes() { strokes.length = 0; ballMesh.count = 0; tubeMesh.count = 0; }
+function beginStroke(s) { s.pen = { b0: ballMesh.count, t0: tubeMesh.count, last: null, lastL: null, r: SIZES[state.size] }; }
 function endStroke(s) {
-  if (s.pen && s.pen.start < strokeMesh.count) strokes.push({ start: s.pen.start, end: strokeMesh.count });
+  if (s.pen && s.pen.b0 < ballMesh.count) strokes.push({ b0: s.pen.b0, t0: s.pen.t0 });
   s.pen = null;
 }
 const _pp = new THREE.Vector3();
@@ -351,18 +382,46 @@ function penPoint(s, ray) {
     if (Math.abs(_pp.x) > BW / 2 || Math.abs(_pp.y) > BH / 2) return null;
     _pp.z = BOARD_Z + 0.003; return _pp;
   }
-  const dist = Math.max(0.25, Math.min(2.5, 50 / Math.max(s.palm, 20)));   // ближе рука = ближе линия
-  return _pp.copy(ray.direction).multiplyScalar(dist).add(ray.origin);
+  return s.tip;   // настоящая 3D-точка щипка
 }
 function extendStroke(s, ray) {
   const pen = s.pen, p = penPoint(s, ray);
   if (!p) { pen.last = null; return; }
-  if (!pen.last) { if (stamp(p, pen.r)) pen.last = p.clone(); return; }
-  const d = p.distanceTo(pen.last), step = pen.r * 0.7;
-  if (d < step) return;
-  const n = Math.floor(d / step);
-  for (let k = 1; k <= n; k++) { _tmp.copy(pen.last).lerp(p, k / n); if (!stamp(_tmp, pen.r)) break; }
-  pen.last.copy(p);
+  const step = Math.max(pen.r * 1.3, 0.006);
+  if (!pen.last) { if (addPoint(pen, p)) pen.last = p.clone(); return; }
+  if (p.distanceTo(pen.last) < step) return;
+  if (addPoint(pen, p)) pen.last.copy(p);
+}
+
+// ---------------------------------------------------------------- 3D-рука (скелет из метрических точек MediaPipe)
+const handMat = [0x9fe0ff, 0xffc27a].map(c => new THREE.MeshLambertMaterial({ color: c, transparent: true, opacity: 0.92 }));
+const jointGeo = new THREE.SphereGeometry(1, 8, 6), boneGeo = new THREE.CylinderGeometry(1, 1, 1, 8, 1, true);
+slots.forEach(s => {
+  const g = new THREE.Group(); g.visible = false; s.joints = []; s.bones = []; s.tip = new THREE.Vector3(); s.jp = [];
+  for (let i = 0; i < 21; i++) { const m = new THREE.Mesh(jointGeo, handMat[s.i]); m.scale.setScalar(TIPS.includes(i) ? 0.0095 : 0.0072); g.add(m); s.joints.push(m); s.jp.push(new THREE.Vector3()); }
+  CONN.forEach(() => { const m = new THREE.Mesh(boneGeo, handMat[s.i]); g.add(m); s.bones.push(m); });
+  world.add(g); s.g3 = g;
+});
+const _bv = new THREE.Vector3(), _bq = new THREE.Quaternion();
+function update3D(s, u, v, ew, eh) {
+  const ray = rayFromUV(u, v, ew, eh);
+  const dist = s.w ? s.dist : Math.max(0.25, Math.min(2.5, 45 / Math.max(s.palm, 20)));
+  s.tip.copy(ray.direction).multiplyScalar(dist);   // точка щипка в мире: луч через курсор × расстояние до руки
+  if (!s.w) { s.g3.visible = false; return; }
+  const w = s.w, mx = (w[4].x + w[8].x) / 2, my = (w[4].y + w[8].y) / 2, mz = (w[4].z + w[8].z) / 2;
+  for (let i = 0; i < 21; i++) {
+    // камера MediaPipe: x вправо, y вниз, z от камеры -> мир three: x вправо, y вверх, z к зрителю
+    s.jp[i].set(w[i].x - mx, -(w[i].y - my), -(w[i].z - mz)).applyQuaternion(headQ).add(s.tip);
+    s.joints[i].position.copy(s.jp[i]);
+  }
+  CONN.forEach(([a, b], k) => {
+    const A = s.jp[a], B = s.jp[b], m = s.bones[k];
+    _bv.copy(B).sub(A); const len = _bv.length(); if (len < 1e-5) return;
+    m.position.copy(A).add(B).multiplyScalar(0.5); m.quaternion.copy(_bq.setFromUnitVectors(_upv, _bv.divideScalar(len)));
+    m.scale.set(0.0042, len, 0.0042);
+  });
+  handMat[s.i].emissive.setHex(s.pinch ? 0x1f6b1f : 0x000000);
+  s.g3.visible = true;
 }
 
 // ---------------------------------------------------------------- взаимодействие
@@ -391,12 +450,14 @@ function release(slot) {
 }
 const _tmp = new THREE.Vector3();
 function processHands(now, dt, ew, eh) {
+  figure.updateMatrixWorld(true);
   const rects = menuRects(ew, eh);
   slots.forEach(s => {
     if (s.present && now - s.lastSeen > 400) { s.present = false; s.pinch = false; s.downEdge = s.upEdge = false; }
-    if (!s.present) { release(s); endStroke(s); s.hoverBtn = null; s.hoverCube = null; return; }
+    if (!s.present) { release(s); endStroke(s); s.turnRef = null; s.g3.visible = false; s.hoverBtn = null; s.hoverCube = null; return; }
     const [u, v] = imgToEye(s.img[0], s.img[1], ew, eh); s.uv = [u, v];
     const px = u * ew, py = v * eh;
+    update3D(s, u, v, ew, eh);
     s.hoverBtn = null;
     for (const r of rects) if (px >= r.x && px <= r.x + r.w && py >= r.y && py <= r.y + r.h) { s.hoverBtn = r.id; break; }
     if (s.downEdge) {
@@ -410,13 +471,17 @@ function processHands(now, dt, ew, eh) {
             hit.cube.grabbedBy = s; hit.cube.floating = false; hit.cube.vel.set(0, 0, 0);
             s.grab = { cube: hit.cube, dist: hit.t, palm0: s.palm, vel: new THREE.Vector3(), last: hit.cube.mesh.position.clone() };
           }
-        } else beginStroke(s);
+        } else if (state.turn && state.mode === 'draw3d') s.turnRef = { u0: u, v0: v, ry: figure.rotation.y, rx: figure.rotation.x };
+        else beginStroke(s);
       }
     }
-    if (s.upEdge) { s.upEdge = false; release(s); endStroke(s); s.blocked = false; }
+    if (s.upEdge) { s.upEdge = false; release(s); endStroke(s); s.turnRef = null; s.blocked = false; }
     if (state.mode !== 'cubes') {
       s.hoverCube = null;
-      if (s.pen && s.pinch && !s.blocked) extendStroke(s, rayFromUV(u, v, ew, eh));
+      if (s.turnRef && s.pinch && !s.blocked) {
+        figure.rotation.y = s.turnRef.ry + (u - s.turnRef.u0) * 6;
+        figure.rotation.x = Math.max(-1.2, Math.min(1.2, s.turnRef.rx + (v - s.turnRef.v0) * 4));
+      } else if (s.pen && s.pinch && !s.blocked) extendStroke(s, rayFromUV(u, v, ew, eh));
     } else if (s.grab) {
       const ray = rayFromUV(u, v, ew, eh), g = s.grab;
       const k = Math.max(0.45, Math.min(2.4, g.palm0 / Math.max(s.palm, 1)));   // ближе рука = ближе кубик
@@ -461,7 +526,7 @@ function drawEyeHud(ew, eh, now) {
   const ctx = hud;
   menuRects(ew, eh).forEach(r => {
     const hov = slots.some(s => s.present && s.hoverBtn === r.id), fl = flash[r.id] && now - flash[r.id] < 250;
-    const on = (r.id === 'debug' && state.debug) || (r.id === 'mock' && state.mock);
+    const on = (r.id === 'debug' && state.debug) || (r.id === 'mock' && state.mock) || (r.id === 'turn' && state.turn);
     ctx.fillStyle = fl ? 'rgba(120,255,140,.95)' : hov ? 'rgba(62,166,255,.92)' : on ? 'rgba(40,110,70,.8)' : 'rgba(12,18,30,.72)';
     rr(ctx, r.x, r.y, r.w, r.h, 12); ctx.fill();
     ctx.strokeStyle = hov ? '#fff' : 'rgba(255,255,255,.45)'; ctx.lineWidth = 2; ctx.stroke();
@@ -479,17 +544,18 @@ function drawEyeHud(ew, eh, now) {
     if (!s.present || !s.lm) return;
     const P = s.lm.map(p => { const [u, v] = imgToEye(p.x, p.y, ew, eh); return [u * ew, v * eh]; });
     const col = s.pinch ? '#7dff6a' : s.color;
+    if (!s.w) {   // запасной 2D-скелет, если нет метрических точек
     ctx.lineWidth = 4; ctx.lineCap = 'round'; ctx.strokeStyle = col;
     ctx.beginPath(); CONN.forEach(([a, b]) => { ctx.moveTo(P[a][0], P[a][1]); ctx.lineTo(P[b][0], P[b][1]); }); ctx.stroke();
     P.forEach((p, i) => { ctx.fillStyle = TIPS.includes(i) ? '#fff' : col; ctx.beginPath(); ctx.arc(p[0], p[1], TIPS.includes(i) ? 7 : 4.5, 0, 7); ctx.fill(); });
+    }
     const [u, v] = s.uv || imgToEye(s.img[0], s.img[1], ew, eh), cx = u * ew, cy = v * eh;
-    ctx.strokeStyle = s.pinch ? '#7dff6a' : '#fff'; ctx.lineWidth = 3;
-    ctx.beginPath(); ctx.arc(cx, cy, s.pinch ? 12 : 22, 0, 7); ctx.stroke();
-    if (state.mode !== 'cubes' && !s.hoverBtn) { ctx.fillStyle = penCss(); ctx.beginPath(); ctx.arc(cx, cy, s.pinch ? 7 : 5, 0, 7); ctx.fill(); }
+    ctx.strokeStyle = s.pinch ? 'rgba(125,255,106,.9)' : 'rgba(255,255,255,.5)'; ctx.lineWidth = 2;
+    ctx.beginPath(); ctx.arc(cx, cy, s.pinch ? 8 : 14, 0, 7); ctx.stroke();
+    if (!s.w && state.mode !== 'cubes' && !s.hoverBtn) { ctx.fillStyle = penCss(); ctx.beginPath(); ctx.arc(cx, cy, s.pinch ? 7 : 5, 0, 7); ctx.fill(); }
     if (s.grab) { ctx.fillStyle = 'rgba(125,255,106,.35)'; ctx.beginPath(); ctx.arc(cx, cy, 30, 0, 7); ctx.fill(); }
   });
-  ctx.fillStyle = 'rgba(255,255,255,.7)'; ctx.beginPath(); ctx.arc(ew / 2, eh / 2, 3, 0, 7); ctx.fill();
-  if (!slots.some(s => s.present) && state.started) {
+  if (!slots.some(s => s.present) && state.started && !state.seen) {
     ctx.fillStyle = 'rgba(255,255,255,.8)'; ctx.font = '20px system-ui,sans-serif'; ctx.textAlign = 'center'; ctx.textBaseline = 'top';
     ctx.fillText('покажи руки в камеру', ew / 2, eh * 0.06 + (state.debug ? 118 : 0));
   }
@@ -499,7 +565,7 @@ function drawEyeHud(ew, eh, now) {
       orient.has ? `гиро a${(orient.a / D2R).toFixed(0)} b${(orient.b / D2R).toFixed(0)} g${(orient.g / D2R).toFixed(0)}` : 'гиро: нет (тяни мышью/пальцем)',
       `IPD ${(state.ipd * 1000).toFixed(0)}мм · FOV ${state.fov.toFixed(0)}° · видео ${camOK ? vidW + '×' + vidH : 'нет'} · гр ${state.qAuto ? 'авто' : ''}${state.q}`,
       'щипок: ' + slots.map(s => s.present ? `${s.i ? 'B' : 'A'} ${s.ratio.toFixed(2)}${s.pinch ? '●' : '○'}` : `${s.i ? 'B' : 'A'} —`).join('  '),
-      `${MODE_LABEL[state.mode]} · кисть ${(SIZES[state.size] * 2000).toFixed(0)}мм · мазков ${strokes.length} · точек ${strokeMesh.count}`,
+      `${MODE_LABEL[state.mode]} · кисть ${(SIZES[state.size] * 2000).toFixed(0)}мм · мазков ${strokes.length} · точек ${ballMesh.count}`,
     ];
     ctx.font = '16px ui-monospace,monospace'; ctx.textAlign = 'left'; ctx.textBaseline = 'top';
     const x = ew * 0.05, y = eh * 0.03;
@@ -527,6 +593,7 @@ function frame(now) {
   updateHead();
   const eyes = layout(), ew = eyes[0].w, eh = eyes[0].h;
   processHands(now, dt, ew, eh);
+  if (!state.seen && slots.some(s => s.present)) state.seen = true;
   stepCubes(now, dt);
 
   const half = state.ipd / 2;
@@ -572,7 +639,7 @@ async function start() {
 $('go').addEventListener('click', start);
 resetCubes(); resize(); requestAnimationFrame(frame);
 window.__vr = {
-  state, cubes, slots, strokes, strokeMesh, recenter, resetCubes, start, orient,
+  state, cubes, slots, strokes, strokeMesh: ballMesh, tubeMesh, figure, recenter, resetCubes, start, orient,
   setMode(m) { state.mode = m; onModeChange(); },
   uvOfCube(i) {
     const e = layout()[0], v = cubes[i].mesh.position.clone().applyQuaternion(headQ.clone().invert());
