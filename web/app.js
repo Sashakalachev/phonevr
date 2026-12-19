@@ -22,6 +22,8 @@ const state = {
   page: 'main',       // main | settings
   q: 1, qAuto: true,  // качество 0..2, авто-подстройка по FPS
   color: 0, size: 2,
+  xr: false, fovAdj: 0, camRot: 0,   // AR-режим, подстройка FOV, поворот/отражение кадра камеры в AR (0..7)
+  lagMs: 90,                         // на сколько отстают от гироскопа кадры камеры (компенсация)
 };
 const QSCALE = [0.5, 0.75, 1.0];
 const PALETTE = ['#ff3b30', '#ff9f0a', '#ffd60a', '#30d158', '#0a84ff', '#bf5af2', '#ffffff', 'rainbow'];
@@ -43,26 +45,17 @@ const orient = { a: 0, b: 0, g: 0, has: false, lastT: 0 };
 let yawOffset = 0, needRecenter = true;
 const manual = { yaw: 0, pitch: 0 };
 let vidW = 640, vidH = 480, camOK = false;
-const stats = { infMs: 0, fps: 0, handFps: 0, handCount: 0, _hf: 0, _ht: 0 };
+const stats = { camFps: 0, infMs: 0, fps: 0, handFps: 0, handCount: 0, _hf: 0, _ht: 0 };
 const logLines = [];
 function log(s) { logLines.push(s); if (logLines.length > 4) logLines.shift(); console.log(s); }
 
 // ---------------------------------------------------------------- three.js
-const glCanvas = $('gl'), hudCanvas = $('hud'), video = $('cam');
-const renderer = new THREE.WebGLRenderer({ canvas: glCanvas, antialias: true, alpha: false, powerPreference: 'high-performance' });
+const glCanvas = $('gl'), hudCanvas = $('hud'), video = $('camL'), videoR = $('camR');
+const renderer = new THREE.WebGLRenderer({ canvas: glCanvas, antialias: true, alpha: true, premultipliedAlpha: true, powerPreference: 'high-performance' });
 renderer.autoClear = false;
-renderer.setClearColor(0x05070c, 1);
+renderer.setClearColor(0x000000, 0);
 let PR = 1;
 const hud = hudCanvas.getContext('2d');
-
-// фон: видео с камеры (ортокамера, размер в CSS-пикселях)
-const bgScene = new THREE.Scene();
-const bgCam = new THREE.OrthographicCamera(-1, 1, 1, -1, 0, 10);
-const bgMat = new THREE.MeshBasicMaterial({ color: 0x151b26, depthTest: false, depthWrite: false });
-const bgPlane = new THREE.Mesh(new THREE.PlaneGeometry(1, 1), bgMat);
-bgPlane.position.z = -5;
-bgScene.add(bgPlane);
-let videoTex = null;
 
 // мир
 const world = new THREE.Scene();
@@ -75,7 +68,7 @@ grid.position.y = FLOOR_Y; grid.material.transparent = true; grid.material.opaci
 const camL = new THREE.PerspectiveCamera(62, 1, 0.05, 60);
 const camR = new THREE.PerspectiveCamera(62, 1, 0.05, 60);
 const headCam = new THREE.PerspectiveCamera(62, 1, 0.05, 60);
-const headQ = new THREE.Quaternion();
+const headQ = new THREE.Quaternion(), headPos = new THREE.Vector3();
 const raycaster = new THREE.Raycaster();
 
 // кубики
@@ -111,6 +104,20 @@ function onOrient(e) {
   orient.has = true; orient.lastT = performance.now();
 }
 window.addEventListener('deviceorientation', onOrient, true);
+const HN = 96, hQ = Array.from({ length: HN }, () => new THREE.Quaternion()), hT = new Float64Array(HN), lagQ = new THREE.Quaternion();
+let hI = 0, hCount = 0;
+function laggedQ(now) {   // поза головы «из прошлого»: объекты должны отставать так же, как видео с камеры
+  hQ[hI].copy(rawQ); hT[hI] = now; hI = (hI + 1) % HN; hCount = Math.min(hCount + 1, HN);
+  if (state.lagMs <= 0 || hCount < 2) return rawQ;
+  const target = now - state.lagMs;
+  let newer = (hI - 1 + HN) % HN;
+  for (let k = 1; k < hCount; k++) {
+    const older = (hI - 1 - k + HN * 2) % HN;
+    if (hT[older] <= target) { const span = hT[newer] - hT[older]; return lagQ.slerpQuaternions(hQ[older], hQ[newer], span > 0 ? Math.min(1, (target - hT[older]) / span) : 1); }
+    newer = older;
+  }
+  return hQ[newer];
+}
 function updateHead() {
   if (orient.has) {
     _e.set(orient.b, orient.a, -orient.g, 'YXZ');
@@ -122,7 +129,7 @@ function updateHead() {
   }
   if (needRecenter && (orient.has || performance.now() > 1500)) { recenter(); needRecenter = false; }
   yawQ.setFromAxisAngle(yAxis, yawOffset);
-  headQ.copy(yawQ).multiply(rawQ);
+  headQ.copy(yawQ).multiply(laggedQ(performance.now()));
 }
 function recenter() {
   if (orient.has) {
@@ -141,7 +148,7 @@ window.addEventListener('pointermove', e => {
 });
 // двойной тап — стерео/моно
 let lastTap = 0;
-glCanvas.addEventListener('pointerup', () => { const n = performance.now(); if (n - lastTap < 350) state.stereo = !state.stereo; lastTap = n; });
+glCanvas.addEventListener('pointerup', () => { const n = performance.now(); if (n - lastTap < 350) { state.stereo = !state.stereo; applyCamLayout(); } lastTap = n; });
 
 // ---------------------------------------------------------------- раскладка глаз
 function layout() {
@@ -160,24 +167,30 @@ function resize() {
   const W = window.innerWidth, H = window.innerHeight;
   const rpr = Math.max(0.5, Math.min(window.devicePixelRatio || 1, 1.5) * QSCALE[state.q]);
   PR = Math.min(rpr, 1.25);   // HUD дешевле, чем 3D
-  renderer.setPixelRatio(rpr); renderer.setSize(W, H, false);
+  if (!state.xr) { renderer.setPixelRatio(rpr); renderer.setSize(W, H, false); }
   hudCanvas.width = Math.round(W * PR); hudCanvas.height = Math.round(H * PR);
+  applyCamLayout();
 }
+function applyCamLayout() { document.body.classList.toggle('mono', !state.stereo); }
 window.addEventListener('resize', resize);
 
 // ---------------------------------------------------------------- камера
 async function startCamera() {
   try {
     const stream = await navigator.mediaDevices.getUserMedia({
-      video: { facingMode: { ideal: 'environment' }, width: { ideal: 640 }, height: { ideal: 480 } }, audio: false });
-    video.srcObject = stream;
-    await video.play();
+      video: { facingMode: { ideal: 'environment' }, width: { ideal: 960 }, height: { ideal: 540 }, frameRate: { ideal: 60 } }, audio: false });
+    video.srcObject = stream; videoR.srcObject = stream;   // оба глаза — один и тот же поток
+    await video.play(); videoR.play().catch(() => {});
     await new Promise(r => { if (video.videoWidth) r(); else video.onloadedmetadata = r; });
     vidW = video.videoWidth; vidH = video.videoHeight;
-    videoTex = new THREE.VideoTexture(video);
-    videoTex.minFilter = THREE.LinearFilter; videoTex.magFilter = THREE.LinearFilter; videoTex.generateMipmaps = false;
-    bgMat.map = videoTex; bgMat.color.set(0xffffff); bgMat.needsUpdate = true;
-    camOK = true; log('камера ' + vidW + 'x' + vidH);
+    camOK = true;
+    const st = stream.getVideoTracks()[0].getSettings();
+    log('камера ' + vidW + 'x' + vidH + ' @' + (st.frameRate ? Math.round(st.frameRate) : '?'));
+    if (video.requestVideoFrameCallback) {   // измеряем реальную частоту кадров камеры
+      let n = 0, t0 = 0;
+      const cb = now => { n++; if (!t0) t0 = now; if (now - t0 > 1000) { stats.camFps = n * 1000 / (now - t0); n = 0; t0 = now; } video.requestVideoFrameCallback(cb); };
+      video.requestVideoFrameCallback(cb);
+    }
   } catch (err) {
     log('камера: ' + (err && err.message || err));
     $('msg').textContent = 'Камера недоступна: ' + (err && err.message || err) + '. Продолжаю без видео.';
@@ -242,12 +255,15 @@ async function initHands() {
   handsReady = true; log('модель рук готова');
 }
 let lastSend = 0;
+function submitHands(src) {
+  if (!handsReady || handsBusy) return;
+  const t0 = performance.now(); handsBusy = true;
+  handsObj.send({ image: src }).catch(e => log('hands: ' + e)).finally(() => { handsBusy = false; stats.infMs = stats.infMs * 0.8 + (performance.now() - t0) * 0.2; });
+}
 function pumpHands() {
+  if (state.xr) return;
   const t0 = performance.now();
-  if (handsReady && camOK && !handsBusy && video.readyState >= 2 && !state.mock && t0 - lastSend > (state.q === 0 ? 50 : 25)) {
-    handsBusy = true; lastSend = t0;
-    handsObj.send({ image: video }).catch(e => log('hands: ' + e)).finally(() => { handsBusy = false; stats.infMs = stats.infMs * 0.8 + (performance.now() - t0) * 0.2; });
-  }
+  if (camOK && video.readyState >= 2 && !state.mock && t0 - lastSend > (state.q === 0 ? 50 : 25)) { lastSend = t0; submitHands(video); }
   if (video.requestVideoFrameCallback) video.requestVideoFrameCallback(pumpHands); else setTimeout(pumpHands, 33);
 }
 
@@ -270,12 +286,16 @@ function mockHand(t) {
 
 // ---------------------------------------------------------------- меню
 const MODES = ['cubes', 'draw3d', 'board'];
+const GAMES = {};   // зарегистрированные игры (см. window.PhoneVR.register)
+let curMode = 'cubes';
 const MODE_LABEL = { cubes: 'Кубики', draw3d: '3D кисть', board: 'Холст' };
 function menuButtons() {
   const row1 = [['mode', MODE_LABEL[state.mode]], ['center', 'Центр'], ['stereo', state.stereo ? 'Моно' : 'Стерео'],
     ['quality', 'Гр.: ' + (state.qAuto ? 'авто' : ['низк', 'сред', 'выс'][state.q])], ['page', state.page === 'main' ? 'Ещё' : 'Назад'], ['hide', 'Скрыть']];
   let row2;
-  if (state.page === 'settings') row2 = [['ipdm', 'IPD −'], ['ipdp', 'IPD +'], ['fovm', 'FOV −'], ['fovp', 'FOV +'], ['debug', 'Дебаг'], ['mock', 'Мок']];
+  if (state.page === 'settings') return [[['ipdm', 'IPD −'], ['ipdp', 'IPD +'], ['fovm', 'FOV −'], ['fovp', 'FOV +'], ['lagm', 'Лаг −'], ['lagp', 'Лаг +']],
+    [['page', 'Назад'], ['debug', 'Дебаг'], ['camrot', 'Кадр ' + state.camRot], ['mock', 'Мок'], ['quality', 'Гр.: ' + (state.qAuto ? 'авто' : ['низк', 'сред', 'выс'][state.q])], ['hide', 'Скрыть']]];
+  else if (GAMES[state.mode]) row2 = (GAMES[state.mode].buttons || []).map(([id, l]) => ['g:' + id, l]);
   else if (state.mode === 'cubes') row2 = [['reset', 'Сброс']];
   else { row2 = [['color', ''], ['thin', 'Тоньше'], ['thick', 'Толще'], ['undo', 'Отмена'], ['clear', 'Очистить']]; if (state.mode === 'draw3d') row2.push(['turn', 'Крутить']); }
   return [row1, row2];
@@ -290,10 +310,14 @@ function menuRects(ew, eh) {
 }
 const flash = {};
 function onModeChange() {
+  const prev = GAMES[curMode]; if (prev && prev.exit) prev.exit();
+  curMode = state.mode;
   slots.forEach(s => { release(s); endStroke(s); });
+  figure.visible = !GAMES[state.mode];
   cubes.forEach(c => { c.mesh.visible = state.mode === 'cubes'; });
   board.visible = state.mode === 'board';
   state.page = 'main'; state.turn = false;
+  const cur = GAMES[state.mode]; if (cur && cur.enter) cur.enter();
   if (state.mode === 'board') figure.rotation.set(0, 0, 0);   // холст всегда лицом к тебе
 }
 function activate(id) {
@@ -303,7 +327,7 @@ function activate(id) {
     case 'page': state.page = state.page === 'main' ? 'settings' : 'main'; break;
     case 'center': recenter(); break;
     case 'reset': resetCubes(); break;
-    case 'stereo': state.stereo = !state.stereo; break;
+    case 'stereo': state.stereo = !state.stereo; applyCamLayout(); break;
     case 'quality':
       if (state.qAuto) { state.qAuto = false; state.q = 0; } else if (state.q < 2) state.q++; else state.qAuto = true;
       resize(); break;
@@ -312,8 +336,11 @@ function activate(id) {
     case 'show': state.menuOpen = true; break;
     case 'ipdm': state.ipd = Math.max(0.03, state.ipd - 0.004); break;
     case 'ipdp': state.ipd = Math.min(0.09, state.ipd + 0.004); break;
-    case 'fovm': state.fov = Math.max(35, state.fov - 3); break;
-    case 'fovp': state.fov = Math.min(100, state.fov + 3); break;
+    case 'fovm': state.fov = Math.max(35, state.fov - 3); state.fovAdj -= 3; break;
+    case 'fovp': state.fov = Math.min(100, state.fov + 3); state.fovAdj += 3; break;
+    case 'lagm': state.lagMs = Math.max(0, state.lagMs - 20); break;
+    case 'lagp': state.lagMs = Math.min(300, state.lagMs + 20); break;
+    case 'camrot': state.camRot = (state.camRot + 1) % 8; break;
     case 'mock': state.mock = !state.mock; if (!state.mock) slots.forEach(s => { s.present = false; s.pinch = false; }); break;
     case 'color': state.color = (state.color + 1) % PALETTE.length; break;
     case 'thin': state.size = Math.max(0, state.size - 1); break;
@@ -321,6 +348,7 @@ function activate(id) {
     case 'turn': state.turn = !state.turn; break;
     case 'undo': undoStroke(); break;
     case 'clear': clearStrokes(); break;
+    default: if (id.startsWith('g:')) { const g = GAMES[state.mode]; if (g && g.onButton) g.onButton(id.slice(2)); }
   }
 }
 
@@ -393,41 +421,24 @@ function extendStroke(s, ray) {
   if (addPoint(pen, p)) pen.last.copy(p);
 }
 
-// ---------------------------------------------------------------- 3D-рука (скелет из метрических точек MediaPipe)
-const handMat = [0x9fe0ff, 0xffc27a].map(c => new THREE.MeshLambertMaterial({ color: c, transparent: true, opacity: 0.92 }));
-const jointGeo = new THREE.SphereGeometry(1, 8, 6), boneGeo = new THREE.CylinderGeometry(1, 1, 1, 8, 1, true);
-slots.forEach(s => {
-  const g = new THREE.Group(); g.visible = false; s.joints = []; s.bones = []; s.tip = new THREE.Vector3(); s.jp = [];
-  for (let i = 0; i < 21; i++) { const m = new THREE.Mesh(jointGeo, handMat[s.i]); m.scale.setScalar(TIPS.includes(i) ? 0.0095 : 0.0072); g.add(m); s.joints.push(m); s.jp.push(new THREE.Vector3()); }
-  CONN.forEach(() => { const m = new THREE.Mesh(boneGeo, handMat[s.i]); g.add(m); s.bones.push(m); });
-  world.add(g); s.g3 = g;
-});
-const _bv = new THREE.Vector3(), _bq = new THREE.Quaternion();
+// ---------------------------------------------------------------- положение руки в пространстве (без отрисовки скелета)
+slots.forEach(s => { s.tip = new THREE.Vector3(); s.jp = Array.from({ length: 21 }, () => new THREE.Vector3()); s.g3 = { visible: false }; });
 function update3D(s, u, v, ew, eh) {
   const ray = rayFromUV(u, v, ew, eh);
   const dist = s.w ? s.dist : Math.max(0.25, Math.min(2.5, 45 / Math.max(s.palm, 20)));
-  s.tip.copy(ray.direction).multiplyScalar(dist);   // точка щипка в мире: луч через курсор × расстояние до руки
-  if (!s.w) { s.g3.visible = false; return; }
+  s.tip.copy(ray.direction).multiplyScalar(dist).add(ray.origin);   // точка щипка в мире: луч через курсор × расстояние до руки
+  if (!s.w) return;
   const w = s.w, mx = (w[4].x + w[8].x) / 2, my = (w[4].y + w[8].y) / 2, mz = (w[4].z + w[8].z) / 2;
   for (let i = 0; i < 21; i++) {
     // камера MediaPipe: x вправо, y вниз, z от камеры -> мир three: x вправо, y вверх, z к зрителю
     s.jp[i].set(w[i].x - mx, -(w[i].y - my), -(w[i].z - mz)).applyQuaternion(headQ).add(s.tip);
-    s.joints[i].position.copy(s.jp[i]);
   }
-  CONN.forEach(([a, b], k) => {
-    const A = s.jp[a], B = s.jp[b], m = s.bones[k];
-    _bv.copy(B).sub(A); const len = _bv.length(); if (len < 1e-5) return;
-    m.position.copy(A).add(B).multiplyScalar(0.5); m.quaternion.copy(_bq.setFromUnitVectors(_upv, _bv.divideScalar(len)));
-    m.scale.set(0.0042, len, 0.0042);
-  });
-  handMat[s.i].emissive.setHex(s.pinch ? 0x1f6b1f : 0x000000);
-  s.g3.visible = true;
 }
 
 // ---------------------------------------------------------------- взаимодействие
 function rayFromUV(u, v, ew, eh) {
-  headCam.fov = state.fov; headCam.aspect = ew / eh; headCam.updateProjectionMatrix();
-  headCam.position.set(0, 0, 0); headCam.quaternion.copy(headQ); headCam.updateMatrixWorld(true);
+  headCam.fov = effFov(ew / eh); headCam.aspect = ew / eh; headCam.updateProjectionMatrix();
+  headCam.position.copy(headPos); headCam.quaternion.copy(headQ); headCam.updateMatrixWorld(true);
   raycaster.setFromCamera({ x: u * 2 - 1, y: -(v * 2 - 1) }, headCam);
   return raycaster.ray;
 }
@@ -472,7 +483,7 @@ function processHands(now, dt, ew, eh) {
             s.grab = { cube: hit.cube, dist: hit.t, palm0: s.palm, vel: new THREE.Vector3(), last: hit.cube.mesh.position.clone() };
           }
         } else if (state.turn && state.mode === 'draw3d') s.turnRef = { u0: u, v0: v, ry: figure.rotation.y, rx: figure.rotation.x };
-        else beginStroke(s);
+        else if (state.mode === 'draw3d' || state.mode === 'board') beginStroke(s);
       }
     }
     if (s.upEdge) { s.upEdge = false; release(s); endStroke(s); s.turnRef = null; s.blocked = false; }
@@ -540,19 +551,13 @@ function drawEyeHud(ew, eh, now) {
     while (fs > 9 && ctx.measureText(r.label).width > r.w - 8) { fs--; ctx.font = `bold ${fs}px system-ui,sans-serif`; }
     ctx.textAlign = 'center'; ctx.textBaseline = 'middle'; ctx.fillText(r.label, r.x + r.w / 2, r.y + r.h / 2);
   });
+  const gdef = GAMES[state.mode]; if (gdef && gdef.hud) gdef.hud(ctx, ew, eh, now);
   slots.forEach(s => {
     if (!s.present || !s.lm) return;
-    const P = s.lm.map(p => { const [u, v] = imgToEye(p.x, p.y, ew, eh); return [u * ew, v * eh]; });
-    const col = s.pinch ? '#7dff6a' : s.color;
-    if (!s.w) {   // запасной 2D-скелет, если нет метрических точек
-    ctx.lineWidth = 4; ctx.lineCap = 'round'; ctx.strokeStyle = col;
-    ctx.beginPath(); CONN.forEach(([a, b]) => { ctx.moveTo(P[a][0], P[a][1]); ctx.lineTo(P[b][0], P[b][1]); }); ctx.stroke();
-    P.forEach((p, i) => { ctx.fillStyle = TIPS.includes(i) ? '#fff' : col; ctx.beginPath(); ctx.arc(p[0], p[1], TIPS.includes(i) ? 7 : 4.5, 0, 7); ctx.fill(); });
-    }
     const [u, v] = s.uv || imgToEye(s.img[0], s.img[1], ew, eh), cx = u * ew, cy = v * eh;
     ctx.strokeStyle = s.pinch ? 'rgba(125,255,106,.9)' : 'rgba(255,255,255,.5)'; ctx.lineWidth = 2;
     ctx.beginPath(); ctx.arc(cx, cy, s.pinch ? 8 : 14, 0, 7); ctx.stroke();
-    if (!s.w && state.mode !== 'cubes' && !s.hoverBtn) { ctx.fillStyle = penCss(); ctx.beginPath(); ctx.arc(cx, cy, s.pinch ? 7 : 5, 0, 7); ctx.fill(); }
+    if ((state.mode === 'draw3d' || state.mode === 'board') && !s.hoverBtn) { ctx.fillStyle = penCss(); ctx.beginPath(); ctx.arc(cx, cy, s.pinch ? 7 : 5, 0, 7); ctx.fill(); }
     if (s.grab) { ctx.fillStyle = 'rgba(125,255,106,.35)'; ctx.beginPath(); ctx.arc(cx, cy, 30, 0, 7); ctx.fill(); }
   });
   if (!slots.some(s => s.present) && state.started && !state.seen) {
@@ -563,7 +568,8 @@ function drawEyeHud(ew, eh, now) {
     const L = [
       `FPS ${stats.fps.toFixed(0)} · руки ${stats.handCount} (${stats.handFps.toFixed(0)}/с, ${stats.infMs.toFixed(0)}мс) · ${state.stereo ? 'стерео' : 'моно'}`,
       orient.has ? `гиро a${(orient.a / D2R).toFixed(0)} b${(orient.b / D2R).toFixed(0)} g${(orient.g / D2R).toFixed(0)}` : 'гиро: нет (тяни мышью/пальцем)',
-      `IPD ${(state.ipd * 1000).toFixed(0)}мм · FOV ${state.fov.toFixed(0)}° · видео ${camOK ? vidW + '×' + vidH : 'нет'} · гр ${state.qAuto ? 'авто' : ''}${state.q}`,
+      `IPD ${(state.ipd * 1000).toFixed(0)}мм · FOV ${effFov(ew / eh).toFixed(0)}° · видео ${camOK ? vidW + '×' + vidH : 'нет'} · кам ${stats.camFps.toFixed(0)}к/с · лаг ${state.lagMs}мс · гр ${state.qAuto ? 'авто' : ''}${state.q}`,
+      state.xr ? `AR 6DoF · поз ${headPos.x.toFixed(2)} ${headPos.y.toFixed(2)} ${headPos.z.toFixed(2)} · камера ${xr.w}×${xr.h} · кадр ${state.camRot}` : 'гироскоп (без позиции)',
       'щипок: ' + slots.map(s => s.present ? `${s.i ? 'B' : 'A'} ${s.ratio.toFixed(2)}${s.pinch ? '●' : '○'}` : `${s.i ? 'B' : 'A'} —`).join('  '),
       `${MODE_LABEL[state.mode]} · кисть ${(SIZES[state.size] * 2000).toFixed(0)}мм · мазков ${strokes.length} · точек ${ballMesh.count}`,
     ];
@@ -577,43 +583,45 @@ function drawEyeHud(ew, eh, now) {
 // ---------------------------------------------------------------- главный цикл
 let lastT = performance.now(), fpsAcc = 0, fpsN = 0, qLow = 0, qHigh = 0;
 const _off = new THREE.Vector3(), _xAxis = new THREE.Vector3(1, 0, 0);
-function frame(now) {
-  requestAnimationFrame(frame);
+function effFov(ea) {   // вертикальный FOV виртуальной камеры; в AR берём реальный FOV камеры телефона
+  if (!state.xr || !xr.tanV) return state.fov;
+  return 2 * Math.atan(ea < xr.upAsp ? xr.tanV : xr.tanH / ea) / D2R + state.fovAdj;
+}
+function frame(now) { requestAnimationFrame(frame); if (!state.xr) tick(now, false); }
+function tick(now, xrMode) {
   const dt = Math.min(0.05, (now - lastT) / 1000); lastT = now;
   fpsAcc += dt; fpsN++;
   if (fpsAcc > 0.5) {
     stats.fps = fpsN / fpsAcc; fpsAcc = 0; fpsN = 0;
-    if (state.qAuto && state.started) {   // авто-качество: подстраиваем разрешение под FPS
+    if (state.qAuto && state.started && !xrMode) {   // авто-качество: подстраиваем разрешение под FPS
       if (stats.fps < 38) { qLow++; qHigh = 0; } else if (stats.fps > 56) { qHigh++; qLow = 0; } else { qLow = 0; qHigh = 0; }
       if (qLow >= 3 && state.q > 0) { state.q--; qLow = 0; resize(); }
       if (qHigh >= 12 && state.q < 2) { state.q++; qHigh = 0; resize(); }
     }
   }
   if (state.mock) mockHand(now);
-  updateHead();
+  if (!xrMode) updateHead();
   const eyes = layout(), ew = eyes[0].w, eh = eyes[0].h;
   processHands(now, dt, ew, eh);
   if (!state.seen && slots.some(s => s.present)) state.seen = true;
   stepCubes(now, dt);
+  const gcur = GAMES[state.mode]; if (gcur && gcur.update) gcur.update(dt, now);
 
-  const half = state.ipd / 2;
+  const half = state.ipd / 2, fovE = effFov(ew / eh);
   _off.copy(_xAxis).applyQuaternion(headQ);
-  [camL, camR, headCam].forEach(c => { c.fov = state.fov; c.aspect = ew / eh; c.updateProjectionMatrix(); c.quaternion.copy(headQ); });
-  camL.position.copy(_off).multiplyScalar(-half); camR.position.copy(_off).multiplyScalar(half);
+  [camL, camR, headCam].forEach(c => { c.fov = fovE; c.aspect = ew / eh; c.updateProjectionMatrix(); c.quaternion.copy(headQ); });
+  camL.position.copy(_off).multiplyScalar(-half).add(headPos); camR.position.copy(_off).multiplyScalar(half).add(headPos); headCam.position.copy(headPos);
 
-  const va = vidW / vidH, ea = ew / eh;
-  let dw, dh; if (ea < va) { dh = eh; dw = eh * va; } else { dw = ew; dh = ew / va; }
-  bgCam.left = -ew / 2; bgCam.right = ew / 2; bgCam.top = eh / 2; bgCam.bottom = -eh / 2; bgCam.updateProjectionMatrix();
-  bgPlane.scale.set(dw, dh, 1);
-
-  renderer.setScissorTest(false); renderer.setViewport(0, 0, window.innerWidth, window.innerHeight); renderer.clear();
-  renderer.setScissorTest(true);
-  eyes.forEach((e, i) => {
-    renderer.setViewport(e.x, e.y, e.w, e.h); renderer.setScissor(e.x, e.y, e.w, e.h);
-    renderer.render(bgScene, bgCam);
-    renderer.clearDepth();
-    renderer.render(world, state.stereo ? (i ? camR : camL) : headCam);
-  });
+  if (xrMode) renderXR(eyes, now);
+  else {
+    // камера показана обычными <video> под этим холстом; здесь рисуется только прозрачный слой с 3D
+    renderer.setScissorTest(false); renderer.setViewport(0, 0, window.innerWidth, window.innerHeight); renderer.clear();
+    renderer.setScissorTest(true);
+    eyes.forEach((e, i) => {
+      renderer.setViewport(e.x, e.y, e.w, e.h); renderer.setScissor(e.x, e.y, e.w, e.h);
+      renderer.render(world, state.stereo ? (i ? camR : camL) : headCam);
+    });
+  }
 
   hud.setTransform(PR, 0, 0, PR, 0, 0); hud.clearRect(0, 0, window.innerWidth, window.innerHeight);
   eyes.forEach(e => {
@@ -623,9 +631,122 @@ function frame(now) {
   if (state.stereo) { hud.fillStyle = '#000'; hud.fillRect(window.innerWidth / 2 - 2, 0, 4, window.innerHeight); }
 }
 
+// ---------------------------------------------------------------- AR 6DoF: WebXR + ARCore (Chrome на Android)
+const xr = {
+  session: null, layer: null, binding: null, ref: null, rt: null, ext: new THREE.Texture(), lastTex: null,
+  w: 640, h: 480, upAsp: 4 / 3, tanH: 0, tanV: 0, hasCam: false,
+  handRT: null, handBuf: null, handCanvas: null, handCtx: null, handImg: null, lastHand: 0,
+};
+const camScene = new THREE.Scene(), camOrtho = new THREE.OrthographicCamera(-0.5, 0.5, 0.5, -0.5, 0, 2);
+camOrtho.position.z = 1;
+const camUni = { map: { value: xr.ext }, eyeAsp: { value: 1 }, imgAsp: { value: 1.333 }, rot: { value: 0 }, flip: { value: 0 } };
+const camQuad = new THREE.Mesh(new THREE.PlaneGeometry(1, 1), new THREE.ShaderMaterial({
+  uniforms: camUni, depthTest: false, depthWrite: false,
+  vertexShader: 'varying vec2 vUv; void main(){ vUv = uv; gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0); }',
+  fragmentShader: `
+    uniform sampler2D map; uniform float eyeAsp, imgAsp, rot, flip; varying vec2 vUv;
+    void main(){
+      // «cover»: показываем центральную часть кадра, как object-fit: cover
+      vec2 s = eyeAsp < imgAsp ? vec2(eyeAsp / imgAsp, 1.0) : vec2(1.0, imgAsp / eyeAsp);
+      vec2 q = (vUv - 0.5) * s;                     // координаты «прямого» кадра, y вверх
+      vec2 t;                                        // -> координаты сырой текстуры камеры
+      if (rot < 0.5) t = q; else if (rot < 1.5) t = vec2(-q.y, q.x); else if (rot < 2.5) t = -q; else t = vec2(q.y, -q.x);
+      t += 0.5; if (flip > 0.5) t.y = 1.0 - t.y;
+      gl_FragColor = vec4(texture2D(map, t).rgb, 1.0);
+    }`,
+}));
+camQuad.frustumCulled = false; camScene.add(camQuad);
+
+function setExternalTexture(tex) {
+  if (xr.lastTex === tex) return;
+  const gl = renderer.getContext();
+  gl.bindTexture(gl.TEXTURE_2D, tex);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR); gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE); gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+  const p = renderer.properties.get(xr.ext); p.__webglTexture = tex; p.__webglInit = true;
+  xr.lastTex = tex; renderer.resetState();
+}
+function setCamUniforms(ea) {
+  camUni.eyeAsp.value = ea; camUni.imgAsp.value = xr.upAsp;
+  camUni.rot.value = state.camRot % 4; camUni.flip.value = state.camRot >= 4 ? 1 : 0;
+}
+function grabHandFrame(now) {   // кадр камеры -> маленькая картинка -> MediaPipe
+  xr.lastHand = now;
+  const hw = 320, hh = Math.max(2, Math.round(hw / xr.upAsp));
+  if (!xr.handRT || xr.handRT.width !== hw || xr.handRT.height !== hh) {
+    xr.handRT = new THREE.WebGLRenderTarget(hw, hh, { depthBuffer: false }); xr.handBuf = new Uint8Array(hw * hh * 4);
+    xr.handCanvas = document.createElement('canvas'); xr.handCanvas.width = hw; xr.handCanvas.height = hh;
+    xr.handCtx = xr.handCanvas.getContext('2d'); xr.handImg = xr.handCtx.createImageData(hw, hh);
+  }
+  setCamUniforms(xr.upAsp);
+  renderer.setRenderTarget(xr.handRT); renderer.setScissorTest(false); renderer.setViewport(0, 0, hw, hh);
+  renderer.render(camScene, camOrtho);
+  renderer.readRenderTargetPixels(xr.handRT, 0, 0, hw, hh, xr.handBuf);
+  const src = xr.handBuf, dst = xr.handImg.data;
+  for (let y = 0; y < hh; y++) dst.set(src.subarray((hh - 1 - y) * hw * 4, (hh - y) * hw * 4), y * hw * 4);
+  xr.handCtx.putImageData(xr.handImg, 0, 0);
+  vidW = hw; vidH = hh; camOK = true;
+  submitHands(xr.handCanvas);
+}
+function renderXR(eyes, now) {
+  const L = xr.layer, W = L.framebufferWidth, H = L.framebufferHeight;
+  const sx = W / window.innerWidth, sy = H / window.innerHeight;
+  if (xr.hasCam && handsReady && !handsBusy && !state.mock && now - xr.lastHand > 60) grabHandFrame(now);
+  renderer.setRenderTargetFramebuffer(xr.rt, L.framebuffer); renderer.setRenderTarget(xr.rt);
+  renderer.setScissorTest(false); renderer.setViewport(0, 0, W, H); renderer.clear();
+  renderer.setScissorTest(true);
+  eyes.forEach((e, i) => {
+    const x = e.x * sx, y = e.y * sy, w = e.w * sx, h = e.h * sy;
+    renderer.setViewport(x, y, w, h); renderer.setScissor(x, y, w, h);
+    if (xr.hasCam) { setCamUniforms(e.w / e.h); renderer.render(camScene, camOrtho); renderer.clearDepth(); }
+    renderer.render(world, state.stereo ? (i ? camR : camL) : headCam);
+  });
+}
+function onXRFrame(t, frame) {
+  xr.session.requestAnimationFrame(onXRFrame);
+  const pose = frame.getViewerPose(xr.ref);
+  if (!pose || !pose.views.length) return;
+  const T = pose.transform, view = pose.views[0];
+  headPos.set(T.position.x, T.position.y, T.position.z);
+  headQ.set(T.orientation.x, T.orientation.y, T.orientation.z, T.orientation.w);
+  if (view.camera) {
+    const cam = view.camera;
+    xr.w = cam.width; xr.h = cam.height; xr.hasCam = true;
+    setExternalTexture(xr.binding.getCameraImage(cam));
+    xr.upAsp = (state.camRot % 2) ? xr.h / xr.w : xr.w / xr.h;
+    // поле зрения самой камеры: проекция ARCore обрезана под экран, восстанавливаем по соотношению сторон
+    const P = view.projectionMatrix, As = P[5] / P[0];
+    if (As >= xr.upAsp) { xr.tanH = 1 / P[0]; xr.tanV = xr.tanH / xr.upAsp; } else { xr.tanV = 1 / P[5]; xr.tanH = xr.tanV * xr.upAsp; }
+  }
+  tick(performance.now(), true);
+}
+async function startXRSession() {
+  if (!navigator.xr) throw new Error('WebXR недоступен: нужен Chrome на Android и страница по https');
+  if (!(await navigator.xr.isSessionSupported('immersive-ar'))) throw new Error('AR не поддерживается: нужны Chrome и «Службы Google Play для AR» (ARCore)');
+  xr.session = await navigator.xr.requestSession('immersive-ar', {
+    requiredFeatures: ['local', 'camera-access'], optionalFeatures: ['dom-overlay'], domOverlay: { root: $('overlay') } });
+  const gl = renderer.getContext();
+  state.xr = true; renderer.setPixelRatio(1); renderer.setSize(window.innerWidth, window.innerHeight, false);
+  await gl.makeXRCompatible();
+  xr.layer = new XRWebGLLayer(xr.session, gl, { alpha: false, antialias: false, depth: true, framebufferScaleFactor: 0.8 });
+  xr.session.updateRenderState({ baseLayer: xr.layer });
+  xr.binding = new XRWebGLBinding(xr.session, gl);
+  xr.ref = await xr.session.requestReferenceSpace('local');
+  xr.rt = new THREE.WebGLRenderTarget(xr.layer.framebufferWidth, xr.layer.framebufferHeight);
+  xr.session.addEventListener('end', () => location.reload());
+  xr.session.requestAnimationFrame(onXRFrame);
+}
+
 // ---------------------------------------------------------------- старт
-async function start() {
-  $('go').disabled = true; $('msg').textContent = 'Запуск…';
+async function start(mode) {
+  $('go').disabled = true; $('goxr').disabled = true; $('msg').textContent = 'Запуск…';
+  const fail = e => { $('msg').textContent = String(e && e.message || e); $('go').disabled = false; $('goxr').disabled = false; };
+  if (mode === 'xr') {
+    try { await startXRSession(); } catch (e) { return fail(e); }
+    state.started = true; $('start').style.display = 'none'; resize();
+    initHands().catch(e => log('hands init: ' + e));
+    return;
+  }
   try { if (typeof DeviceOrientationEvent !== 'undefined' && typeof DeviceOrientationEvent.requestPermission === 'function') await DeviceOrientationEvent.requestPermission(); } catch (e) { log('гиро: ' + e); }
   try { await document.documentElement.requestFullscreen({ navigationUI: 'hide' }); } catch (e) { /* не страшно */ }
   try { await screen.orientation.lock('landscape'); } catch (e) { /* не страшно */ }
@@ -636,15 +757,21 @@ async function start() {
   state.started = true; $('start').style.display = 'none';
   pumpHands();
 }
-$('go').addEventListener('click', start);
+$('go').addEventListener('click', () => start('gyro'));
+$('goxr').addEventListener('click', () => start('xr'));
+try { if (navigator.xr && navigator.xr.isSessionSupported) navigator.xr.isSessionSupported('immersive-ar').then(ok => { if (ok) $('goxr').style.display = 'inline-block'; }).catch(() => {}); } catch (e) { /* нет WebXR */ }
 resetCubes(); resize(); requestAnimationFrame(frame);
+window.PhoneVR = {   // API для игр
+  THREE, scene: world, slots, state, get headQ() { return headQ; }, get headPos() { return headPos; },
+  register(def) { GAMES[def.id] = def; MODES.push(def.id); MODE_LABEL[def.id] = def.label; },
+};
 window.__vr = {
-  state, cubes, slots, strokes, strokeMesh: ballMesh, tubeMesh, figure, recenter, resetCubes, start, orient,
+  state, cubes, slots, strokes, strokeMesh: ballMesh, tubeMesh, figure, recenter, resetCubes, start, orient, headPos, headQ, xr, stats,
   setMode(m) { state.mode = m; onModeChange(); },
   uvOfCube(i) {
-    const e = layout()[0], v = cubes[i].mesh.position.clone().applyQuaternion(headQ.clone().invert());
+    const e = layout()[0], v = cubes[i].mesh.position.clone().sub(headPos).applyQuaternion(headQ.clone().invert());
     if (v.z >= 0) return null;
-    const f = 1 / Math.tan(state.fov * D2R / 2), asp = e.w / e.h;
+    const f = 1 / Math.tan(effFov(e.w / e.h) * D2R / 2), asp = e.w / e.h;
     return [0.5 + (v.x / -v.z) * f / asp * 0.5, 0.5 - (v.y / -v.z) * f * 0.5];
   },
   eyeUvToImg(u, v) {
