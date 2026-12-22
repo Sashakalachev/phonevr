@@ -235,15 +235,19 @@ function reset() { l = 14; n.set(0, -.04, 1).normalize(); aimToThroat(); pending
 let pending = 0, flying = false, scale = 2, srcMode = 'pose', steps = 0, lastDir = Vc(0, 0, -1);
 const SCALES = [1, 2, 3, 5, 8], lastPos = Vc();
 const STRIDE = 0.7;                      // метров на шаг до масштаба
-// шагомер по акселерометру
-let g0 = 0, sm = 0, prevSm = 0, lastStepT = 0, dynNow = 0; const TH = 1.1;
+// шагомер по акселерометру: убираем гравитацию медленным фильтром, берём модуль остатка, ловим пики с адаптивным порогом
+let gx = 0, gy = 0, gz = 0, haveG = false, sm = 0, prevSm = 0, lastStepT = 0, env = 0, thrNow = 0.6, sens = 2;
+const SENS_THR = [0, 0.9, 0.6, 0.4];
 function onMotion(e) {
   const a = e.accelerationIncludingGravity; if (!a || a.x == null) return;
-  const m = Math.hypot(a.x, a.y, a.z);
-  g0 = g0 ? g0 * .98 + m * .02 : m;
-  sm = sm * .6 + (m - g0) * .4; dynNow = sm;
+  if (!haveG) { gx = a.x; gy = a.y; gz = a.z; haveG = true; return; }
+  gx = gx * .98 + a.x * .02; gy = gy * .98 + a.y * .02; gz = gz * .98 + a.z * .02;
+  const m = Math.hypot(a.x - gx, a.y - gy, a.z - gz);
+  sm = sm * .55 + m * .45;
+  env = Math.max(env * .997, sm);
+  thrNow = Math.max(SENS_THR[sens], env * .35);
   const t = performance.now();
-  if (prevSm <= TH && sm > TH && t - lastStepT > 300) { lastStepT = t; stepOnce(); }
+  if (prevSm <= thrNow && sm > thrNow && t - lastStepT > 260) { lastStepT = t; stepOnce(); }
   prevSm = sm;
 }
 function stepOnce() { steps++; pending += STRIDE * scale; }
@@ -280,21 +284,45 @@ function update(dt, now) {
   R.autoClear = ac;
 }
 function where() { const x = Math.abs(l) - A; return x < B * .5 ? 'Внутри горловины' : l > 0 ? 'Мир A: лес' : 'Мир B: пустыня'; }
+// ---- руки из камеры поверх червоточины: вырезаем по контуру пальцев и ладони
+const BONES = [[0, 1, 2, 3, 4], [0, 5, 6, 7, 8], [9, 10, 11, 12], [13, 14, 15, 16], [0, 17, 18, 19, 20]], PALM = [0, 1, 5, 9, 13, 17];
+const mc = document.createElement('canvas'), mx = mc.getContext('2d');
+function drawHands(ctx, ew, eh) {
+  const vs = V.vid, src = vs.src, now = performance.now();
+  if (!src || (src.readyState != null && src.readyState < 2)) return;
+  const hs = V.slots.filter(h => h.present && h.lm && now - h.lastSeen < 400); if (!hs.length) return;
+  const iw = Math.ceil(ew), ih = Math.ceil(eh);
+  if (mc.width !== iw || mc.height !== ih) { mc.width = iw; mc.height = ih; }
+  mx.globalCompositeOperation = 'source-over'; mx.clearRect(0, 0, iw, ih);
+  const k = Math.max(ew / vs.w, eh / vs.h), dw = vs.w * k, dh = vs.h * k;
+  mx.fillStyle = mx.strokeStyle = '#fff'; mx.lineCap = mx.lineJoin = 'round'; mx.shadowColor = '#fff'; mx.shadowBlur = Math.max(2, eh * .008);
+  hs.forEach(h => {
+    const P = h.lm.map(p => { const e = V.imgToEye(p.x, p.y, ew, eh); return [e[0] * ew, e[1] * eh]; });
+    const fw = Math.max(6, h.palm * k * .3);
+    mx.lineWidth = fw;
+    BONES.forEach(ch => { mx.beginPath(); ch.forEach((id, i) => i ? mx.lineTo(P[id][0], P[id][1]) : mx.moveTo(P[id][0], P[id][1])); mx.stroke(); });
+    mx.beginPath(); PALM.forEach((id, i) => i ? mx.lineTo(P[id][0], P[id][1]) : mx.moveTo(P[id][0], P[id][1])); mx.closePath(); mx.fill(); mx.lineWidth = fw * 1.1; mx.stroke();
+  });
+  mx.shadowBlur = 0; mx.globalCompositeOperation = 'source-in';
+  try { mx.drawImage(src, (ew - dw) / 2, (eh - dh) / 2, dw, dh); } catch (e) { return; }
+  ctx.drawImage(mc, 0, 0);
+}
 function hud(ctx, ew, eh) {
   if (!built) return;
+  drawHands(ctx, ew, eh);
   ctx.textAlign = 'center'; ctx.textBaseline = 'top'; ctx.shadowColor = '#000'; ctx.shadowBlur = 6; ctx.fillStyle = '#fff';
   ctx.font = `bold ${Math.round(eh * .05)}px system-ui,sans-serif`; ctx.fillText(where(), ew / 2, eh * .03);
   ctx.font = `${Math.round(eh * .035)}px system-ui,sans-serif`; ctx.fillStyle = '#cfe9ff';
   const x = Math.max(0, Math.abs(l) - A);
   ctx.fillText(`до горловины ${x.toFixed(1)} м · шаг ×${scale}`, ew / 2, eh * .09);
   ctx.fillText(poseMode() ? 'иди по комнате — ты двигаешься' : (st.xr ? 'шаги по акселерометру' : `шагай на месте или вперёд · шагов ${steps}`), ew / 2, eh * .13);
-  if (st.debug) ctx.fillText(`акс ${dynNow.toFixed(2)} (порог ${TH}) l=${l.toFixed(1)}`, ew / 2, eh * .17);
+  ctx.globalAlpha = .6; ctx.fillText(`акс ${sm.toFixed(2)} / порог ${thrNow.toFixed(2)} · чувств. ${sens}`, ew / 2, eh * .17); ctx.globalAlpha = 1;
   ctx.shadowBlur = 0;
 }
 let grids = [];
 V.register({
   id: 'worm', label: 'Червоточ.',
-  get buttons() { return [['reset', 'Заново'], ['fly', flying ? 'Стоп' : 'Лететь'], ['sm', 'Шаг −'], ['sp', 'Шаг +'], ['src', st.xr ? (srcMode === 'pose' ? 'Ход: поза' : 'Ход: шаги') : 'Ход: шаги']]; },
+  get buttons() { return [['reset', 'Заново'], ['fly', flying ? 'Стоп' : 'Лететь'], ['sm', 'Шаг −'], ['sp', 'Шаг +'], ['sens', 'Чувств. ' + sens], ['src', st.xr ? (srcMode === 'pose' ? 'Ход: поза' : 'Ход: шаги') : 'Ход: шаги']]; },
   enter() {
     build(); root.visible = true; reset();
     grids = []; V.scene.children.forEach(o => { if (o.isLineSegments && o.visible) { grids.push(o); o.visible = false; } });
@@ -304,6 +332,7 @@ V.register({
   update, hud,
   onButton(id) {
     if (id === 'reset') reset();
+    else if (id === 'sens') sens = sens % 3 + 1;
     else if (id === 'fly') flying = !flying;
     else if (id === 'sm') scale = SCALES[Math.max(0, SCALES.indexOf(scale) - 1)];
     else if (id === 'sp') scale = SCALES[Math.min(SCALES.length - 1, SCALES.indexOf(scale) + 1)];

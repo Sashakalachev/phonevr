@@ -206,7 +206,7 @@ const slots = [0, 1].map(i => ({
   i, present: false, lastSeen: 0, lm: null, img: [0.5, 0.5], pinch: false, ratio: 1, palm: 0.1,
   downEdge: false, upEdge: false, grab: null, hoverBtn: null, hoverCube: null, color: i ? '#ffa24a' : '#4ad8ff',
 }));
-const PINCH_ON = 0.32, PINCH_OFF = 0.5;
+const PINCH_ON = 0.42, PINCH_OFF = 0.65;
 let handsObj = null, handsReady = false, handsBusy = false;
 
 function onHandResults(res) {
@@ -239,8 +239,16 @@ function onHandResults(res) {
       const d = Math.max(0.2, Math.min(1.6, FOCAL_PX * (vidW / 640) * sw / Math.max(si, 1)));
       if (!wasPresent) { best.fd.reset(d, now); best.dist = d; } else best.dist = best.fd.f(d, now);
     } else best.w = null;
-    best.ratio = pd / Math.max(palm, 1);
-    const np = best.pinch ? best.ratio < PINCH_OFF : best.ratio < PINCH_ON;
+    // щипок: сравниваем кончики пальцев с размером ладони; если есть 3D-координаты в метрах — считаем по ним (не зависит от наклона руки)
+    const d3 = (a, b) => Math.hypot(a.x - b.x, a.y - b.y, a.z - b.z);
+    const w3 = best.w;
+    let r2 = pd / Math.max(Math.max(palm, Math.hypot((lm[5].x - lm[17].x) * vidW, (lm[5].y - lm[17].y) * vidH) * 1.1), 1);
+    let r3 = w3 ? d3(w3[4], w3[8]) / Math.max(d3(w3[0], w3[9]), d3(w3[5], w3[17]) * 1.1, 1e-3) : r2;
+    const rr = w3 ? Math.min(r2 * 1.15, r3) : r2;
+    best.ratio = best.ratio == null || !wasPresent ? rr : best.ratio * 0.35 + rr * 0.65;
+    const np0 = best.pinch ? best.ratio < PINCH_OFF : best.ratio < PINCH_ON;
+    best.offN = np0 || !best.pinch ? 0 : (best.offN || 0) + 1;      // отпускание — только если два кадра подряд (кадры рук редкие)
+    const np = best.pinch ? (best.offN < 2) : np0;
     if (np && !best.pinch) best.downEdge = true;
     if (!np && best.pinch) best.upEdge = true;
     best.pinch = np;
@@ -762,7 +770,7 @@ $('goxr').addEventListener('click', () => start('xr'));
 try { if (navigator.xr && navigator.xr.isSessionSupported) navigator.xr.isSessionSupported('immersive-ar').then(ok => { if (ok) $('goxr').style.display = 'inline-block'; }).catch(() => {}); } catch (e) { /* нет WebXR */ }
 resetCubes(); resize(); requestAnimationFrame(frame);
 window.PhoneVR = {   // API для игр
-  THREE, renderer, scene: world, slots, state, get headQ() { return headQ; }, get headPos() { return headPos; },
+  THREE, renderer, imgToEye, get vid() { return { src: state.xr ? xr.handCanvas : video, w: vidW, h: vidH }; }, scene: world, slots, state, get headQ() { return headQ; }, get headPos() { return headPos; },
   register(def) { GAMES[def.id] = def; MODES.push(def.id); MODE_LABEL[def.id] = def.label; },
 };
 window.__vr = {
