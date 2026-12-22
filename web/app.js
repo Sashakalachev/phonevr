@@ -762,7 +762,7 @@ $('goxr').addEventListener('click', () => start('xr'));
 try { if (navigator.xr && navigator.xr.isSessionSupported) navigator.xr.isSessionSupported('immersive-ar').then(ok => { if (ok) $('goxr').style.display = 'inline-block'; }).catch(() => {}); } catch (e) { /* нет WebXR */ }
 resetCubes(); resize(); requestAnimationFrame(frame);
 window.PhoneVR = {   // API для игр
-  THREE, scene: world, slots, state, get headQ() { return headQ; }, get headPos() { return headPos; },
+  THREE, renderer, scene: world, slots, state, get headQ() { return headQ; }, get headPos() { return headPos; },
   register(def) { GAMES[def.id] = def; MODES.push(def.id); MODE_LABEL[def.id] = def.label; },
 };
 window.__vr = {
